@@ -387,8 +387,8 @@ async function fetchIsmFromPrNewswire(wanted: "manufacturing" | "services"): Pro
   const html = await getText(newsroom, true);
   const pattern =
     wanted === "manufacturing"
-      ? /href="(\/news-releases\/[^"]*manufacturing-pmi[^"]*\.html)"/gi
-      : /href="(\/news-releases\/[^"]*services-pmi[^"]*\.html)"/gi;
+      ? /href="((?:https?:\/\/www\.prnewswire\.com)?\/news-releases\/[^"]*manufacturing-pmi[^"]*\.html)"/gi
+      : /href="((?:https?:\/\/www\.prnewswire\.com)?\/news-releases\/[^"]*services-pmi[^"]*\.html)"/gi;
   const links = [...new Set([...html.matchAll(pattern)].map((m) => new URL(m[1], newsroom).toString()))].slice(0, 3);
   if (!links.length) return null;
 
@@ -401,7 +401,6 @@ async function fetchIsmFromPrNewswire(wanted: "manufacturing" | "services"): Pro
 
   const actuals: Actuals[] = [];
   const seenPeriods = new Set<string>();
-  let primaryUrl = links[0];
 
   for (const { link, page } of pages) {
     if (!page) continue;
@@ -412,13 +411,13 @@ async function fetchIsmFromPrNewswire(wanted: "manufacturing" | "services"): Pro
     const values: Record<string, number> = {};
     for (const [metric, value] of Object.entries(parsed.metrics)) if (value != null) values[metric] = value;
     if (!Object.keys(values).length) continue;
-    if (!actuals.length) primaryUrl = link;
     seenPeriods.add(period);
     actuals.push({ period, values, sourceUrl: link });
   }
 
   if (!actuals.length) return null;
   actuals.sort((a, b) => a.period.localeCompare(b.period));
+  const primaryUrl = actuals.at(-1)?.sourceUrl ?? links[0];
   return { actuals, source: "ism-prnewswire", sourceUrl: primaryUrl };
 }
 
