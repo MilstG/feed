@@ -10,11 +10,21 @@ export interface Db {
   close(): Promise<void>;
 }
 
-const cache = globalThis as unknown as { pool?: pg.Pool; local?: Promise<PGlite> };
+const cache = globalThis as unknown as { pool?: pg.Pool; local?: Promise<PGlite>; migrated?: Promise<void> };
 
 export async function openDatabase(options?: { memory?: boolean }): Promise<Db> {
   const url = options?.memory ? "" : process.env.DATABASE_URL?.trim() ?? "";
-  if (url) return openPostgres(url);
+  if (url) {
+    const db = openPostgres(url);
+    cache.migrated ??= migrate(db.query);
+    try {
+      await cache.migrated;
+    } catch (error) {
+      cache.migrated = undefined;
+      throw error;
+    }
+    return db;
+  }
   const local = await openLocal(options?.memory === true);
   return {
     query: async <T>(text: string, params: unknown[] = []) => (await local.query(text, params)).rows as T[],
@@ -51,6 +61,7 @@ function openPostgres(url: string): Db {
     close: async () => {
       await pool.end();
       cache.pool = undefined;
+      cache.migrated = undefined;
     },
   };
 }
