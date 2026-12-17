@@ -165,6 +165,8 @@ curl -s -H "X-Api-Key: $KEY" "$BASE/prints/pce/2026-10"
 curl -s -H "X-Api-Key: $KEY" "$BASE/prints/gdp/2026-Q3"
 curl -s -H "X-Api-Key: $KEY" "$BASE/fomc/latest"
 curl -s -H "X-Api-Key: $KEY" "$BASE/fomc/2026-12-09"
+curl -s -H "X-Api-Key: $KEY" "$BASE/fomc/minutes/latest"
+curl -s -H "X-Api-Key: $KEY" "$BASE/fed/speeches?limit=10"
 
 curl -N -H "X-Api-Key: $KEY" "$BASE/stream"
 
@@ -179,9 +181,16 @@ curl -s -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
 curl -s -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/macro"}' \
   "$BASE/webhooks"
+
+curl -s -H "X-Api-Key: $KEY" "$BASE/webhooks/deliveries?status=failed"
+curl -s -H "X-Api-Key: $KEY" -X POST "$BASE/webhooks/deliveries/DELIVERY_ID/replay"
 ```
 
-Webhook bodies are the JSON event (including the inline `print` or `fomc` payload, `headline`, `source`, and `lag_ms`). `X-Macro-Signature` is `sha256=` plus the hex HMAC-SHA256 of the raw body, keyed with `MACRO_WEBHOOK_SECRET`.
+Open `https://YOUR-SERVICE.up.railway.app/dashboard` in a browser and paste `MACRO_API_KEY` for a live terminal view (release countdown, surprise table, FOMC statement diff, Fed speeches, and live `/stream` SSE).
+
+Without `TRADING_ECONOMICS_API_KEY`, free public nowcasts from the Cleveland Fed (CPI/PCE) and Atlanta Fed GDPNow (GDP) automatically populate consensus fallbacks. Trading Economics and manual `/admin/consensus` overrides always take precedence.
+
+Webhook deliveries retry with exponential backoff (1s, 4s, 15s), log every attempt to `webhook_deliveries`, and can be replayed via `POST /webhooks/deliveries/:id/replay`. Bodies are the JSON event (including the inline `print`, `fomc`, `fomc_minutes`, or `speech` payload, `headline`, `source`, and `lag_ms`). `X-Macro-Signature` is `sha256=` plus the hex HMAC-SHA256 of the raw body, keyed with `MACRO_WEBHOOK_SECRET`.
 
 The OpenAPI document is `openapi.json` in the repo and `GET /openapi.json` on the server.
 

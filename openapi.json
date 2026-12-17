@@ -155,12 +155,56 @@
     },
     "/admin/poll/{release}": {
       "post": {
-        "summary": "Force an immediate live poll for a release (or fomc). Bypasses scheduler wait windows.",
+        "summary": "Force an immediate live poll for a release (or fomc, fomc_minutes, speeches). Bypasses scheduler wait windows.",
         "parameters": [{ "name": "release", "in": "path", "required": true, "schema": { "type": "string" } }],
         "responses": {
           "200": { "description": "Captured or unchanged." },
           "202": { "description": "Not yet available upstream." }
         }
+      }
+    },
+    "/dashboard": {
+      "get": {
+        "security": [],
+        "summary": "Live terminal UI shell (no embedded print data; authenticates API requests in the browser with X-Api-Key).",
+        "responses": { "200": { "description": "text/html" } }
+      }
+    },
+    "/fomc/minutes/latest": {
+      "get": {
+        "summary": "Latest stored FOMC minutes with hawkish/dovish tone analysis.",
+        "responses": { "200": { "description": "Minutes." } }
+      }
+    },
+    "/fomc/minutes/{date}": {
+      "get": {
+        "summary": "FOMC minutes for a meeting date.",
+        "parameters": [{ "name": "date", "in": "path", "required": true, "schema": { "type": "string", "format": "date" } }],
+        "responses": { "200": { "description": "Minutes." } }
+      }
+    },
+    "/fed/speeches": {
+      "get": {
+        "summary": "Recent Federal Reserve Chair, Vice Chair, and Governor speeches.",
+        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }],
+        "responses": { "200": { "description": "Speeches." } }
+      }
+    },
+    "/webhooks/deliveries": {
+      "get": {
+        "summary": "Recent webhook delivery attempts and dead-letter log.",
+        "parameters": [
+          { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["pending", "delivered", "failed"] } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }
+        ],
+        "responses": { "200": { "description": "Deliveries." } }
+      }
+    },
+    "/webhooks/deliveries/{id}/replay": {
+      "post": {
+        "summary": "Replay a recorded webhook delivery.",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Updated delivery record." } }
       }
     }
   }
