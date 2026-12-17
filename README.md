@@ -26,35 +26,123 @@ npm run dev
 
 `npm run generate-keys` prints a fresh pair. Paste them into the environment. Do not commit them.
 
-With no `DATABASE_URL`, the process uses a local PGlite database in `.pglite/`. On Railway, the Postgres plugin sets `DATABASE_URL`.
+With no `DATABASE_URL`, the process uses a local PGlite database in `.pglite/`. On Railway you add a Postgres service and reference its `DATABASE_URL` from the app. The steps are below.
 
 ## Railway
 
-1. In Railway, create a project and choose **Deploy from GitHub repo**. Select `MilstG/feed` and the `main` branch.
-2. Add a **PostgreSQL** database to that project and attach it to the service so `DATABASE_URL` is present on the service. The app reads that variable and refuses to invent a database URL.
-3. Railway builds the Dockerfile. The image is Node 22 plus `pdftotext`, which the DOL claims parser needs. The health check is `GET /health`.
-4. Generate the two secrets on your machine:
+Do these in order. The app service and the Postgres service are two different boxes. Variables, the domain, and the health check all go on the app box.
 
-   ```bash
-   npm run generate-keys
-   ```
+Use the Hobby plan. On the Free plan Railway sleeps the service after a few minutes without traffic, and a sleeping process misses the 8:30am ET release window. On Hobby, leave **Settings → Deploy → Serverless** off.
 
-5. In the service **Variables** tab, set:
+### 1. Make the two secrets first
 
-   | Variable | Required | Purpose |
-   | --- | --- | --- |
-   | `MACRO_API_KEY` | yes | Value from `generate-keys`. Every data route stays locked until this exists. Send it as `X-Api-Key`. |
-   | `MACRO_WEBHOOK_SECRET` | yes, for webhooks | Value from `generate-keys`. HMAC key for `X-Macro-Signature`. |
-   | `DATABASE_URL` | yes | Injected by the Postgres plugin. |
-   | `BLS_API_KEY` | no | [BLS registration](https://data.bls.gov/registrationEngine/). Without it, BLS still answers for the recent window at a low quota. |
-   | `BEA_API_KEY` | no | [BEA signup](https://apps.bea.gov/API/signup/). PCE and GDP stay on the seed until this is set. |
-   | `CENSUS_API_KEY` | no | [Census key signup](https://api.census.gov/data/key_signup.html). Retail stays on the seed until this is set. |
-   | `FRED_API_KEY` | no | [FRED API key](https://fred.stlouisfed.org/docs/api/api_key.html). Used only when the official source fails. |
-   | `TRADING_ECONOMICS_API_KEY` | no | Turns on the consensus provider. Otherwise consensus is null. |
-   | `PORT` | automatic | Railway sets this. |
+On your own computer, before opening Railway:
 
-6. Deploy. Open **Settings → Networking → Generate Domain**. That hostname is the base URL.
-7. `GET /health` should return `{"ok":true,"locked":false,...}` after the API key is set. `locked: true` means `MACRO_API_KEY` is missing.
+```bash
+node -e "const c=require('crypto'); console.log('MACRO_API_KEY='+c.randomBytes(32).toString('base64url')); console.log('MACRO_WEBHOOK_SECRET='+c.randomBytes(32).toString('base64url'))"
+```
+
+No Node installed:
+
+```bash
+echo "MACRO_API_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+echo "MACRO_WEBHOOK_SECRET=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+```
+
+Copy both lines into a password manager. You will paste each value once. Do not commit them, and do not put them in GitHub.
+
+### 2. Let Railway see the GitHub repo
+
+1. Open https://railway.com/new.
+2. Choose **GitHub Repository**.
+3. If `MilstG/feed` is not in the list, click **Configure GitHub**. On GitHub, install the Railway app and grant it `MilstG/feed` (or all repositories). Come back and refresh.
+4. Select **MilstG/feed**. Branch **main**.
+5. Deploy. The first deploy can finish before the API key exists. Data routes stay locked until step 5.
+
+### 3. Check the app service
+
+Click the app box, the one built from GitHub. Open **Settings**.
+
+- Source: GitHub, `MilstG/feed`, branch `main`.
+- Builder: Dockerfile. Leave any custom start command empty. The image already runs `node dist/index.js`.
+- Root directory: empty. The Dockerfile is at the repo root.
+- Healthcheck path: `/health`. Do not use `/`. A request to `/` without the API key returns 503, and Railway will call the service unhealthy.
+- **Settings → Deploy → Serverless:** off.
+
+### 4. Add Postgres and connect it
+
+Railway does not copy `DATABASE_URL` onto the app by itself. If you skip the reference, the app stores data in a file inside the container and loses it on the next deploy.
+
+1. Back on the project canvas, click **+ New**.
+2. **Database → PostgreSQL**. Wait until that box is online.
+3. Click the **app** box again, not the Postgres box.
+4. **Variables → New Variable → Add Reference**.
+5. Pick the Postgres service, then `DATABASE_URL`.
+6. The app's variable list must now contain `DATABASE_URL` whose value is `${{Postgres.DATABASE_URL}}`. If Railway named the database `Postgres-2`, the reference uses that name. That is fine.
+7. Do not paste a copied URL. Do not use `DATABASE_PUBLIC_URL`. Do not enable public networking on the database.
+
+### 5. Paste the secrets on the app
+
+Still on the app's **Variables** tab, add these as plain variables. No quotes and no spaces around the value.
+
+| Name | Value |
+| --- | --- |
+| `MACRO_API_KEY` | the first secret from step 1 |
+| `MACRO_WEBHOOK_SECRET` | the second secret from step 1 |
+
+Do not add `PORT`. Railway sets it.
+
+Optional, same screen, only when you already have the key:
+
+| Name | What it unlocks |
+| --- | --- |
+| `BLS_API_KEY` | higher BLS quota. Recent prints work without it. |
+| `BEA_API_KEY` | live PCE and GDP. Otherwise those stay on the seed. |
+| `CENSUS_API_KEY` | live retail sales. Otherwise retail stays on the seed. |
+| `FRED_API_KEY` | backup when an official source fails. |
+| `TRADING_ECONOMICS_API_KEY` | consensus. Otherwise consensus is null. |
+
+### 6. Wait for the new deploy
+
+Saving variables redeploys the app. If it does not, open the app → **Deployments** → the latest one → **Redeploy**. Wait until that deployment says **Success**.
+
+Open the deploy logs. Two lines mean it is actually up:
+
+```text
+macro feed listening on :<port>
+database: postgres
+```
+
+`database: local file, DATABASE_URL is missing` means step 4 did not land on the app. Delete that variable and add the reference again, then redeploy.
+
+### 7. Give it a public URL
+
+1. App box → **Settings → Networking**.
+2. **Generate Domain**.
+3. Copy the `https://….up.railway.app` URL. Generate it on the app, not on Postgres.
+
+### 8. Check it
+
+```bash
+curl -s https://YOUR-URL.up.railway.app/health
+```
+
+`"ok": true` and `"locked": false` means the API key is set. `"locked": true` means `MACRO_API_KEY` is missing on the app, or the redeploy has not finished.
+
+```bash
+curl -s -H "X-Api-Key: PASTE_MACRO_API_KEY" https://YOUR-URL.up.railway.app/prints/latest
+```
+
+A JSON list of prints is the done state.
+
+| What you see | What to fix |
+| --- | --- |
+| `{"error":"api_locked"}` | `MACRO_API_KEY` is not on the app service. |
+| `{"error":"unauthorized"}` | The header does not match `MACRO_API_KEY`. No quotes, no trailing space. |
+| Railway says unhealthy, or the domain returns 502 | Healthcheck path is not `/health`, or the deploy crashed. Read the deploy log. |
+| `password authentication failed` or `ECONNREFUSED` | `DATABASE_URL` is not the Postgres reference. |
+| Prints disappear after the next deploy | The log said `local file`. Repeat step 4. |
+| GitHub repo never appears | GitHub → Settings → Applications → Railway → Repository access → add `MilstG/feed`. |
 
 The process stays up. Each America/New_York morning it refreshes the official calendars. On a release day it polls the matching source every 25 seconds from the scheduled ET time until the new period shows up, for at most 30 minutes, then stores the print and pushes it to `GET /stream` and to signed webhooks.
 

@@ -23,3 +23,4 @@ process.on("SIGTERM", () => void shutdown());
 process.on("SIGINT", () => void shutdown());
 await app.listen({ port: config.port, host: "0.0.0.0" });
 console.log(`macro feed listening on :${config.port}`);
+console.log(config.databaseUrl ? "database: postgres" : "database: local file, DATABASE_URL is missing");
