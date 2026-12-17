@@ -5,23 +5,37 @@ import { isIP } from "node:net";
 import Fastify, { type FastifyInstance } from "fastify";
 import { getConfig, type AppConfig } from "./config.js";
 import { createTradingEconomicsProvider } from "./consensus.js";
+import { DASHBOARD_HTML } from "./dashboard.js";
 import { isIsoDate, isPeriod, isPrintRelease, nyNow, weekBounds, PRINT_RELEASES, RELEASES } from "./domain.js";
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
-import { ingestErrors, ingestRelease, pollFomcMeeting } from "./ingest.js";
+import {
+  ingestErrors,
+  ingestRelease,
+  pollFedSpeeches,
+  pollFomcMeeting,
+  pollFomcMinutesMeeting,
+} from "./ingest.js";
 import { schedulerStatus } from "./scheduler.js";
 import {
   addWebhook,
+  createWebhookDelivery,
   deleteWebhook,
   getFomc,
+  getFomcMinutes,
   getPrint,
+  getWebhookDelivery,
   latestFomc,
+  latestFomcMinutes,
   latestPrints,
   listCalendar,
+  listFedSpeeches,
   listPrints,
+  listWebhookDeliveries,
   listWebhooks,
   recentLatencyStats,
   setConsensus,
+  updateWebhookDelivery,
   upsertCalendar,
 } from "./store.js";
 
@@ -32,7 +46,7 @@ export function buildServer(db: Db): FastifyInstance {
 
   app.addHook("onRequest", async (request, reply) => {
     const path = request.url.split("?")[0] ?? "";
-    if (path === "/health") return;
+    if (path === "/health" || path === "/dashboard") return;
     const config = getConfig();
     if (!config.apiKey) {
       return reply.code(503).send({
@@ -44,6 +58,10 @@ export function buildServer(db: Db): FastifyInstance {
     const provided = Array.isArray(header) ? header[0] : header ?? "";
     if (!keysMatch(provided, config.apiKey)) return reply.code(401).send({ error: "unauthorized" });
     if (!allow(config.apiKey)) return reply.code(429).send({ error: "rate_limited" });
+  });
+
+  app.get("/dashboard", async (_request, reply) => {
+    return reply.type("text/html; charset=utf-8").send(DASHBOARD_HTML);
   });
 
   app.get("/health", async () => {
@@ -59,7 +77,9 @@ export function buildServer(db: Db): FastifyInstance {
         dol: "live",
         fred: flag(config.fredApiKey),
         fed: "live",
+        fed_speeches: "live",
         ism: "live",
+        nowcast: "live",
         trading_economics: config.tradingEconomicsApiKey ? "configured" : "off",
       },
       scheduler: schedulerStatus(),
@@ -71,16 +91,22 @@ export function buildServer(db: Db): FastifyInstance {
   app.get("/", async () => ({
     name: "US macro feed",
     endpoints: [
+      "GET /dashboard",
       "GET /calendar?from=&to=",
       "GET /prints/latest",
       "GET /prints/:release?limit=",
       "GET /prints/:release/:period",
       "GET /fomc/latest",
       "GET /fomc/:date",
+      "GET /fomc/minutes/latest",
+      "GET /fomc/minutes/:date",
+      "GET /fed/speeches?limit=",
       "GET /stream",
       "POST /webhooks",
       "GET /webhooks",
       "DELETE /webhooks/:id",
+      "GET /webhooks/deliveries?status=&limit=",
+      "POST /webhooks/deliveries/:id/replay",
       "POST /admin/consensus",
       "POST /admin/calendar",
       "POST /admin/poll/:release",
@@ -129,12 +155,31 @@ export function buildServer(db: Db): FastifyInstance {
     return decision;
   });
 
+  app.get("/fomc/minutes/latest", async (_request, reply) => {
+    const minutes = await latestFomcMinutes(db);
+    if (!minutes) return reply.code(404).send({ error: "not_found" });
+    return minutes;
+  });
+
+  app.get("/fomc/minutes/:date", async (request, reply) => {
+    const { date } = request.params as { date: string };
+    if (!isIsoDate(date)) return reply.code(404).send({ error: "not_found" });
+    const minutes = await getFomcMinutes(db, date);
+    if (!minutes) return reply.code(404).send({ error: "not_found" });
+    return minutes;
+  });
+
   app.get("/fomc/:date", async (request, reply) => {
     const { date } = request.params as { date: string };
     if (!isIsoDate(date)) return reply.code(404).send({ error: "not_found" });
     const decision = await getFomc(db, date);
     if (!decision) return reply.code(404).send({ error: "not_found" });
     return decision;
+  });
+
+  app.get("/fed/speeches", async (request) => {
+    const limit = clampLimit((request.query as { limit?: string }).limit);
+    return { speeches: await listFedSpeeches(db, limit) };
   });
 
   app.get("/stream", async (request, reply) => {
@@ -179,6 +224,31 @@ export function buildServer(db: Db): FastifyInstance {
   });
 
   app.get("/webhooks", async () => ({ webhooks: await listWebhooks(db) }));
+
+  app.get("/webhooks/deliveries", async (request) => {
+    const query = request.query as { status?: string; limit?: string };
+    const status = query.status && ["pending", "delivered", "failed"].includes(query.status) ? query.status : undefined;
+    const limit = clampLimit(query.limit);
+    return { deliveries: await listWebhookDeliveries(db, { status, limit }) };
+  });
+
+  app.post("/webhooks/deliveries/:id/replay", async (request, reply) => {
+    const config = getConfig();
+    if (!config.webhookSecret) {
+      return reply.code(503).send({ error: "webhook_secret_missing", message: "Set MACRO_WEBHOOK_SECRET." });
+    }
+    const { id } = request.params as { id: string };
+    const existing = await getWebhookDelivery(db, id);
+    if (!existing) return reply.code(404).send({ error: "not_found" });
+    const body = JSON.stringify(existing.payload);
+    const signature = signatureFor(config.webhookSecret, body);
+    await attemptDelivery(db, existing.id, existing.url, body, signature, {
+      startingAttempts: existing.attempts,
+      retryDelaysMs: [1_000, 4_000],
+    });
+    const updated = await getWebhookDelivery(db, id);
+    return updated ?? existing;
+  });
 
   app.delete("/webhooks/:id", async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -239,6 +309,14 @@ export function buildServer(db: Db): FastifyInstance {
 
   app.post("/admin/poll/:release", async (request, reply) => {
     const { release } = request.params as { release: string };
+    if (release === "speeches") {
+      try {
+        const result = await pollFedSpeeches(db, true);
+        return { release: "speeches", total: result.total, created: result.created.length, speeches: result.created };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
     if (!RELEASES[release]) return reply.code(404).send({ error: "unknown_release" });
     const config = getConfig();
     if (release === "fomc") {
@@ -249,6 +327,17 @@ export function buildServer(db: Db): FastifyInstance {
         const { decision, complete } = await pollFomcMeeting(db, date, isSep);
         if (!decision) return reply.code(202).send({ release: "fomc", date, status: "not_available" });
         return { release: "fomc", date, status: complete ? "captured" : "partial_sep_pending", decision };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (release === "fomc_minutes") {
+      const body = (request.body as { date?: string } | undefined) ?? {};
+      const date = body.date && isIsoDate(body.date) ? body.date : nyNow().toISODate()!;
+      try {
+        const { minutes, created } = await pollFomcMinutesMeeting(db, date);
+        if (!minutes) return reply.code(202).send({ release: "fomc_minutes", date, status: "not_available" });
+        return { release: "fomc_minutes", date, status: created ? "captured" : "unchanged", minutes };
       } catch (error) {
         return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
       }
@@ -274,26 +363,111 @@ export function buildServer(db: Db): FastifyInstance {
   return app;
 }
 
-export async function deliverWebhooks(db: Db, secret: string, event: FeedEvent): Promise<void> {
+export interface WebhookDeliveryOptions {
+  retryDelaysMs?: number[];
+  startingAttempts?: number;
+  fetchImpl?: typeof fetch;
+  skipPublicCheck?: boolean;
+}
+
+const DEFAULT_WEBHOOK_RETRY_DELAYS = [1_000, 4_000, 15_000];
+
+export async function deliverWebhooks(
+  db: Db,
+  secret: string,
+  event: FeedEvent,
+  options?: WebhookDeliveryOptions,
+): Promise<void> {
   if (!secret) return;
   const hooks = await listWebhooks(db);
+  if (!hooks.length) return;
   const body = JSON.stringify(event);
-  const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  const signature = signatureFor(secret, body);
+  const eventKey = event.release
+    ? `${event.release}:${event.period ?? ""}`
+    : event.meeting_date ?? event.speech_id ?? event.at;
+
   await Promise.all(
     hooks.map(async (hook) => {
-      try {
-        await postSigned(hook.url, body, signature);
-      } catch {
-        // Delivery is best-effort. The print is already stored.
-      }
+      const deliveryId = randomUUID();
+      await createWebhookDelivery(db, {
+        id: deliveryId,
+        webhook_id: hook.id,
+        url: hook.url,
+        event_type: event.type,
+        event_key: eventKey,
+        payload: event,
+      });
+      await attemptDelivery(db, deliveryId, hook.url, body, signature, options);
     }),
   );
 }
 
-async function postSigned(url: string, body: string, signature: string): Promise<void> {
-  let current = await assertPublicHttps(url);
+async function attemptDelivery(
+  db: Db,
+  deliveryId: string,
+  url: string,
+  body: string,
+  signature: string,
+  options?: WebhookDeliveryOptions,
+): Promise<void> {
+  const delays = options?.retryDelaysMs ?? DEFAULT_WEBHOOK_RETRY_DELAYS;
+  let attempts = options?.startingAttempts ?? 0;
+  let lastStatus: number | null = null;
+  let lastError: string | null = null;
+
+  for (let i = 0; i <= delays.length; i += 1) {
+    attempts += 1;
+    try {
+      const status = await postSigned(url, body, signature, options?.fetchImpl ?? fetch, options?.skipPublicCheck === true);
+      lastStatus = status;
+      if (status >= 200 && status < 300) {
+        await updateWebhookDelivery(db, deliveryId, {
+          status: "delivered",
+          attempts,
+          http_status: status,
+          last_error: null,
+          delivered_at: new Date().toISOString(),
+        });
+        return;
+      }
+      lastError = `HTTP ${status}`;
+      const retryable = status === 408 || status === 429 || status >= 500;
+      if (!retryable) break;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+
+    await updateWebhookDelivery(db, deliveryId, {
+      status: i < delays.length ? "pending" : "failed",
+      attempts,
+      http_status: lastStatus,
+      last_error: lastError,
+    });
+
+    if (i < delays.length) {
+      await new Promise((resolve) => setTimeout(resolve, delays[i]));
+    }
+  }
+
+  await updateWebhookDelivery(db, deliveryId, {
+    status: "failed",
+    attempts,
+    http_status: lastStatus,
+    last_error: lastError ?? "delivery_failed",
+  });
+}
+
+async function postSigned(
+  url: string,
+  body: string,
+  signature: string,
+  fetchImpl: typeof fetch = fetch,
+  skipPublicCheck = false,
+): Promise<number> {
+  let current = skipPublicCheck ? new URL(url) : await assertPublicHttps(url);
   for (let hop = 0; hop < 3; hop += 1) {
-    const response = await fetch(current, {
+    const response = await fetchImpl(current, {
       method: "POST",
       redirect: "manual",
       headers: {
@@ -307,13 +481,15 @@ async function postSigned(url: string, body: string, signature: string): Promise
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
       await response.body?.cancel();
-      if (!location) return;
-      current = await assertPublicHttps(new URL(location, current).toString());
+      if (!location) return response.status;
+      const nextUrl = new URL(location, current).toString();
+      current = skipPublicCheck ? new URL(nextUrl) : await assertPublicHttps(nextUrl);
       continue;
     }
     await response.body?.cancel();
-    return;
+    return response.status;
   }
+  throw new Error("Too many redirects");
 }
 
 export async function assertPublicHttps(raw: string): Promise<URL> {

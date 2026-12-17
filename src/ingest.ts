@@ -4,6 +4,13 @@ import type { ConsensusProvider } from "./consensus.js";
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
 import {
+  fetchFedSpeeches,
+  fetchFomcMinutesDirect,
+  type FedSpeechRecord,
+  type FomcMinutesRecord,
+} from "./fed-extra.js";
+import { fetchNowcastConsensus } from "./nowcast.js";
+import {
   bundledHistory,
   fetchCalendars,
   fetchFomcDirect,
@@ -17,10 +24,13 @@ import {
   applyConsensus,
   ensureRuleCalendar,
   getFomc,
+  getFomcMinutes,
   publishLatest,
   replaceHistory,
   upsertCalendar,
+  upsertFedSpeech,
   upsertFomc,
+  upsertFomcMinutes,
   type FomcRecord,
   type HistoryRow,
   type PublishResult,
@@ -58,23 +68,44 @@ export async function refreshCalendars(db: Db): Promise<number> {
 }
 
 export async function prefetchConsensus(db: Db, provider: ConsensusProvider): Promise<number> {
-  if (!provider.enabled()) return 0;
+  let total = 0;
+
+  // 1. Free public nowcast fallbacks (Cleveland Fed CPI/PCE + Atlanta Fed GDPNow)
+  // Always lower priority than Trading Economics and manual overrides.
   try {
-    const today = new Date();
-    const from = new Date(today.getTime() - 1000 * 60 * 60 * 24 * 14).toISOString().slice(0, 10);
-    const to = new Date(today.getTime() + 1000 * 60 * 60 * 24 * 14).toISOString().slice(0, 10);
-    const points = await provider.fetch(from, to);
-    await applyConsensus(db, points, provider.name);
-    ingestErrors.delete("consensus");
-    return points.length;
+    const nowcasts = await fetchNowcastConsensus();
+    if (nowcasts.length) {
+      await applyConsensus(db, nowcasts, "nowcast");
+      total += nowcasts.length;
+    }
+    ingestErrors.delete("nowcast");
   } catch (error) {
-    ingestErrors.set("consensus", message(error));
-    return 0;
+    ingestErrors.set("nowcast", message(error));
   }
+
+  // 2. Trading Economics consensus (when API key is configured)
+  if (provider.enabled()) {
+    try {
+      const today = new Date();
+      const from = new Date(today.getTime() - 1000 * 60 * 60 * 24 * 14).toISOString().slice(0, 10);
+      const to = new Date(today.getTime() + 1000 * 60 * 60 * 24 * 14).toISOString().slice(0, 10);
+      const points = await provider.fetch(from, to);
+      await applyConsensus(db, points, provider.name);
+      total += points.length;
+      ingestErrors.delete("consensus");
+    } catch (error) {
+      ingestErrors.set("consensus", message(error));
+    }
+  }
+
+  return total;
 }
 
 export async function backfillAll(db: Db, config: AppConfig, provider: ConsensusProvider): Promise<void> {
   await prefetchConsensus(db, provider);
+  await pollFedSpeeches(db, false).catch((error: unknown) => {
+    ingestErrors.set("speeches", message(error));
+  });
   for (const release of [
     "cpi",
     "jobs",
@@ -138,9 +169,6 @@ export async function ingestRelease(
   let result: PublishResult | null = null;
   if (mode === "backfill") {
     await replaceHistory(db, release, rows, bundle.source);
-    if (provider.enabled()) {
-      await prefetchConsensus(db, provider);
-    }
     return null;
   }
 
@@ -191,7 +219,7 @@ export async function ingestRelease(
   }
 
   // Non-blocking background consensus refresh if any metric is missing consensus
-  if (provider.enabled() && result.print) {
+  if (result.print) {
     const missingConsensus = Object.values(result.print.metrics).some((m) => m.consensus == null);
     if (missingConsensus) {
       void prefetchConsensus(db, provider);
@@ -239,6 +267,59 @@ export async function pollFomcMeeting(
 
   const complete = !isSep || saved.sep != null;
   return { decision: saved, complete };
+}
+
+export async function pollFomcMinutesMeeting(
+  db: Db,
+  meetingDate: string,
+): Promise<{ minutes: FomcMinutesRecord | null; created: boolean }> {
+  const fetched = await fetchFomcMinutesDirect(meetingDate);
+  if (!fetched) return { minutes: null, created: false };
+
+  const existing = await getFomcMinutes(db, meetingDate);
+  const saved = await upsertFomcMinutes(db, fetched);
+  const created = !existing;
+  if (created) {
+    const event: FeedEvent = {
+      type: "fomc_minutes",
+      meeting_date: saved.meeting_date,
+      created: true,
+      at: new Date().toISOString(),
+      headline: saved.headline,
+      source: "fed-direct",
+      fomc_minutes: saved,
+    };
+    feedEvents.emit("event", event);
+  }
+  return { minutes: saved, created };
+}
+
+export async function pollFedSpeeches(
+  db: Db,
+  emitEvents = true,
+): Promise<{ total: number; created: FedSpeechRecord[] }> {
+  const speeches = await fetchFedSpeeches();
+  const created: FedSpeechRecord[] = [];
+  for (const speech of speeches.slice(0, 20)) {
+    const result = await upsertFedSpeech(db, speech);
+    if (result.created) {
+      created.push(result.speech);
+      if (emitEvents) {
+        const event: FeedEvent = {
+          type: "speech",
+          speech_id: result.speech.id,
+          created: true,
+          at: new Date().toISOString(),
+          headline: `${result.speech.speaker}: ${result.speech.title}`,
+          source: "fed-rss",
+          speech: result.speech,
+        };
+        feedEvents.emit("event", event);
+      }
+    }
+  }
+  ingestErrors.delete("speeches");
+  return { total: speeches.length, created };
 }
 
 function emitFomcEvent(decision: FomcRecord, created: boolean, source: string): void {

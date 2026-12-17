@@ -140,9 +140,15 @@ export const RELEASES: Record<string, ReleaseDef> = {
     time: "14:00",
     metrics: {},
   },
+  fomc_minutes: {
+    name: "FOMC minutes",
+    agency: "Federal Reserve",
+    time: "14:00",
+    metrics: {},
+  },
 };
 
-export const PRINT_RELEASES = Object.keys(RELEASES).filter((id) => id !== "fomc");
+export const PRINT_RELEASES = Object.keys(RELEASES).filter((id) => id !== "fomc" && id !== "fomc_minutes");
 
 export function isPrintRelease(id: string): boolean {
   return PRINT_RELEASES.includes(id);

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { fomcMinutesReleaseDate } from "./fed-extra.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -424,6 +425,16 @@ export async function fetchCalendars(): Promise<CalendarEntry[]> {
             agency: "Federal Reserve",
             estimate: meeting.sep ? "sep" : null,
             sourceUrl: meeting.statementUrl ?? "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+          });
+          const minutesDate = fomcMinutesReleaseDate(meeting.date);
+          entries.push({
+            release: "fomc_minutes",
+            period: meeting.date,
+            date: minutesDate,
+            time: "14:00",
+            agency: "Federal Reserve",
+            estimate: null,
+            sourceUrl: `https://www.federalreserve.gov/monetarypolicy/fomcminutes${meeting.date.replace(/-/g, "")}.htm`,
           });
         }
       })

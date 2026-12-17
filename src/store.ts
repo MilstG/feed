@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { appRoot, type Db } from "./db.js";
 import {
   RELEASES,
+  atNewYork,
   calendarId,
   comparePeriods,
   isPrintRelease,
@@ -11,6 +12,11 @@ import {
   ruleCalendar,
   type ReleaseDef,
 } from "./domain.js";
+import {
+  formatFomcMinutesHeadline,
+  type FedSpeechRecord,
+  type FomcMinutesRecord,
+} from "./fed-extra.js";
 import { computeSepDeltas, diffFomcStatements, type FomcStatementDiff, type SepDeltas } from "./fomc-diff.js";
 import { deriveBlsRelease, type Actuals, type CalendarEntry, type SepMedians } from "./parsers.js";
 
@@ -48,6 +54,7 @@ export interface StoredCalendarEntry {
   date: string;
   time: string;
   timezone: "America/New_York";
+  scheduled_at: string | null;
   agency: string;
   estimate: string | null;
   source_url: string | null;
@@ -187,17 +194,27 @@ export async function listCalendar(db: Db, from: string, to: string): Promise<St
      order by release_date, release_time, release_id`,
     [from, to],
   );
-  return rows.map((row) => ({
-    release: row.release_id,
-    name: RELEASES[row.release_id]?.name ?? row.release_id,
-    period: row.period,
-    date: row.release_date,
-    time: row.release_time.slice(0, 5),
-    timezone: "America/New_York",
-    agency: row.agency,
-    estimate: row.estimate,
-    source_url: row.source_url,
-  }));
+  return rows.map((row) => {
+    const time = row.release_time.slice(0, 5);
+    let scheduledAt: string | null = null;
+    try {
+      scheduledAt = atNewYork(row.release_date, time).toUTC().toISO();
+    } catch {
+      scheduledAt = null;
+    }
+    return {
+      release: row.release_id,
+      name: RELEASES[row.release_id]?.name ?? row.release_id,
+      period: row.period,
+      date: row.release_date,
+      time,
+      timezone: "America/New_York",
+      scheduled_at: scheduledAt,
+      agency: row.agency,
+      estimate: row.estimate,
+      source_url: row.source_url,
+    };
+  });
 }
 
 export interface HistoryRow extends Actuals {
@@ -403,15 +420,28 @@ export async function applyConsensus(
   source = "trading-economics",
 ): Promise<void> {
   for (const point of points) {
-    await db.query(
-      `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
-       values ($1, $2, $3, $4, $5, now())
-       on conflict (release_id, period, metric) do update set
-         value = excluded.value,
-         source = excluded.source,
-         updated_at = now()`,
-      [point.release, point.period, point.metric, point.consensus, source],
-    );
+    if (source === "nowcast") {
+      await db.query(
+        `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
+         values ($1, $2, $3, $4, $5, now())
+         on conflict (release_id, period, metric) do update set
+           value = excluded.value,
+           source = excluded.source,
+           updated_at = now()
+         where consensus_cache.source = 'nowcast'`,
+        [point.release, point.period, point.metric, point.consensus, source],
+      );
+    } else {
+      await db.query(
+        `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
+         values ($1, $2, $3, $4, $5, now())
+         on conflict (release_id, period, metric) do update set
+           value = excluded.value,
+           source = excluded.source,
+           updated_at = now()`,
+        [point.release, point.period, point.metric, point.consensus, source],
+      );
+    }
     const override = await db.query(
       "select 1 from consensus_overrides where release_id = $1 and period = $2 and metric = $3",
       [point.release, point.period, point.metric],
@@ -782,3 +812,243 @@ export async function deleteWebhook(db: Db, id: string): Promise<boolean> {
 export async function dueCalendar(db: Db, fromDate: string, toDate: string): Promise<StoredCalendarEntry[]> {
   return listCalendar(db, fromDate, toDate);
 }
+
+// --- FOMC Minutes ---
+
+export async function upsertFomcMinutes(db: Db, minutes: FomcMinutesRecord): Promise<FomcMinutesRecord> {
+  await db.query(
+    `insert into fomc_minutes
+      (meeting_date, released_at, captured_at, minutes_url, summary_text, hawkish_count, dovish_count, tone, source_url)
+     values ($1, $2::timestamptz, coalesce($3::timestamptz, now()), $4, $5, $6, $7, $8, $9)
+     on conflict (meeting_date) do update set
+       released_at = coalesce(fomc_minutes.released_at, excluded.released_at),
+       captured_at = coalesce(fomc_minutes.captured_at, excluded.captured_at),
+       minutes_url = coalesce(excluded.minutes_url, fomc_minutes.minutes_url),
+       summary_text = coalesce(excluded.summary_text, fomc_minutes.summary_text),
+       hawkish_count = excluded.hawkish_count,
+       dovish_count = excluded.dovish_count,
+       tone = excluded.tone,
+       source_url = coalesce(excluded.source_url, fomc_minutes.source_url)`,
+    [
+      minutes.meeting_date,
+      minutes.released_at,
+      minutes.captured_at ?? null,
+      minutes.minutes_url,
+      minutes.summary_text,
+      minutes.hawkish_count,
+      minutes.dovish_count,
+      minutes.tone,
+      minutes.source_url,
+    ],
+  );
+  return (await getFomcMinutes(db, minutes.meeting_date)) ?? minutes;
+}
+
+export async function getFomcMinutes(db: Db, meetingDate: string): Promise<FomcMinutesRecord | null> {
+  const rows = await db.query<{
+    meeting_date: string;
+    released_at: string | Date | null;
+    captured_at: string | Date | null;
+    minutes_url: string | null;
+    summary_text: string | null;
+    hawkish_count: number;
+    dovish_count: number;
+    tone: "hawkish" | "dovish" | "neutral";
+    source_url: string | null;
+  }>("select * from fomc_minutes where meeting_date = $1", [meetingDate]);
+  return rows[0] ? normalizeFomcMinutes(rows[0]) : null;
+}
+
+export async function latestFomcMinutes(db: Db): Promise<FomcMinutesRecord | null> {
+  const rows = await db.query<{
+    meeting_date: string;
+    released_at: string | Date | null;
+    captured_at: string | Date | null;
+    minutes_url: string | null;
+    summary_text: string | null;
+    hawkish_count: number;
+    dovish_count: number;
+    tone: "hawkish" | "dovish" | "neutral";
+    source_url: string | null;
+  }>("select * from fomc_minutes order by meeting_date desc limit 1");
+  return rows[0] ? normalizeFomcMinutes(rows[0]) : null;
+}
+
+function normalizeFomcMinutes(row: {
+  meeting_date: string;
+  released_at: string | Date | null;
+  captured_at: string | Date | null;
+  minutes_url: string | null;
+  summary_text: string | null;
+  hawkish_count: number;
+  dovish_count: number;
+  tone: "hawkish" | "dovish" | "neutral";
+  source_url: string | null;
+}): FomcMinutesRecord {
+  const record: FomcMinutesRecord = {
+    meeting_date: row.meeting_date,
+    headline: "",
+    released_at: row.released_at ? new Date(row.released_at).toISOString() : null,
+    captured_at: row.captured_at ? new Date(row.captured_at).toISOString() : null,
+    minutes_url: row.minutes_url,
+    summary_text: row.summary_text,
+    hawkish_count: Number(row.hawkish_count),
+    dovish_count: Number(row.dovish_count),
+    tone: row.tone,
+    source_url: row.source_url,
+  };
+  record.headline = formatFomcMinutesHeadline(record);
+  return record;
+}
+
+// --- Fed Speeches ---
+
+export async function upsertFedSpeech(
+  db: Db,
+  speech: FedSpeechRecord,
+): Promise<{ speech: FedSpeechRecord; created: boolean }> {
+  const existing = await db.query<{ id: string }>("select id from fed_speeches where id = $1", [speech.id]);
+  const created = existing.length === 0;
+  await db.query(
+    `insert into fed_speeches (id, published_at, speaker, title, location, url, captured_at)
+     values ($1, $2::timestamptz, $3, $4, $5, $6, now())
+     on conflict (id) do update set
+       speaker = excluded.speaker,
+       title = excluded.title,
+       location = coalesce(excluded.location, fed_speeches.location)`,
+    [speech.id, speech.published_at, speech.speaker, speech.title, speech.location, speech.url],
+  );
+  return { speech, created };
+}
+
+export async function listFedSpeeches(db: Db, limit = 20): Promise<FedSpeechRecord[]> {
+  const rows = await db.query<{
+    id: string;
+    published_at: string | Date;
+    speaker: string;
+    title: string;
+    location: string | null;
+    url: string;
+    captured_at: string | Date;
+  }>("select * from fed_speeches order by published_at desc limit $1", [limit]);
+  return rows.map((row) => ({
+    id: row.id,
+    published_at: new Date(row.published_at).toISOString(),
+    speaker: row.speaker,
+    title: row.title,
+    location: row.location,
+    url: row.url,
+    captured_at: new Date(row.captured_at).toISOString(),
+  }));
+}
+
+// --- Webhook Delivery Log ---
+
+export interface WebhookDeliveryRecord {
+  id: string;
+  webhook_id: string;
+  url: string;
+  event_type: string;
+  event_key: string;
+  payload: unknown;
+  status: "pending" | "delivered" | "failed";
+  attempts: number;
+  http_status: number | null;
+  last_error: string | null;
+  created_at: string;
+  delivered_at: string | null;
+}
+
+export async function createWebhookDelivery(
+  db: Db,
+  entry: {
+    id: string;
+    webhook_id: string;
+    url: string;
+    event_type: string;
+    event_key: string;
+    payload: unknown;
+  },
+): Promise<void> {
+  await db.query(
+    `insert into webhook_deliveries (id, webhook_id, url, event_type, event_key, payload, status, attempts)
+     values ($1, $2, $3, $4, $5, $6::jsonb, 'pending', 0)`,
+    [entry.id, entry.webhook_id, entry.url, entry.event_type, entry.event_key, JSON.stringify(entry.payload)],
+  );
+}
+
+export async function updateWebhookDelivery(
+  db: Db,
+  id: string,
+  update: {
+    status: "pending" | "delivered" | "failed";
+    attempts: number;
+    http_status?: number | null;
+    last_error?: string | null;
+    delivered_at?: string | null;
+  },
+): Promise<void> {
+  await db.query(
+    `update webhook_deliveries
+     set status = $2,
+         attempts = $3,
+         http_status = $4,
+         last_error = $5,
+         delivered_at = $6::timestamptz
+     where id = $1`,
+    [
+      id,
+      update.status,
+      update.attempts,
+      update.http_status ?? null,
+      update.last_error ?? null,
+      update.delivered_at ?? null,
+    ],
+  );
+}
+
+export async function getWebhookDelivery(db: Db, id: string): Promise<WebhookDeliveryRecord | null> {
+  const rows = await db.query<WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null }>(
+    "select * from webhook_deliveries where id = $1",
+    [id],
+  );
+  return rows[0] ? normalizeWebhookDelivery(rows[0]) : null;
+}
+
+export async function listWebhookDeliveries(
+  db: Db,
+  options?: { status?: string; limit?: number },
+): Promise<WebhookDeliveryRecord[]> {
+  const limit = Math.min(100, Math.max(1, options?.limit ?? 50));
+  const status = options?.status;
+  const rows = status
+    ? await db.query<WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null }>(
+        "select * from webhook_deliveries where status = $1 order by created_at desc limit $2",
+        [status, limit],
+      )
+    : await db.query<WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null }>(
+        "select * from webhook_deliveries order by created_at desc limit $1",
+        [limit],
+      );
+  return rows.map(normalizeWebhookDelivery);
+}
+
+function normalizeWebhookDelivery(
+  row: WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null },
+): WebhookDeliveryRecord {
+  return {
+    id: row.id,
+    webhook_id: row.webhook_id,
+    url: row.url,
+    event_type: row.event_type,
+    event_key: row.event_key,
+    payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+    status: row.status,
+    attempts: Number(row.attempts),
+    http_status: row.http_status == null ? null : Number(row.http_status),
+    last_error: row.last_error ?? null,
+    created_at: new Date(row.created_at).toISOString(),
+    delivered_at: row.delivered_at ? new Date(row.delivered_at).toISOString() : null,
+  };
+}
+
