@@ -3,10 +3,34 @@ import { redact } from "./config.js";
 import type { ConsensusProvider } from "./consensus.js";
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
-import { fetchCalendars, fetchFredBackup, fetchPrimary, fetchRecentFomc, type SourceBundle } from "./sources.js";
-import { applyConsensus, ensureRuleCalendar, getFomc, publishLatest, replaceHistory, upsertCalendar, upsertFomc, type PublishResult } from "./store.js";
+import {
+  fetchCalendars,
+  fetchFomcDirect,
+  fetchFredBackup,
+  fetchPrimary,
+  fetchRecentFomc,
+  raceReleaseForPeriod,
+  type SourceBundle,
+} from "./sources.js";
+import {
+  applyConsensus,
+  ensureRuleCalendar,
+  getFomc,
+  publishLatest,
+  replaceHistory,
+  upsertCalendar,
+  upsertFomc,
+  type FomcRecord,
+  type PublishResult,
+} from "./store.js";
 
 export const ingestErrors = new Map<string, string>();
+const reconcileTimers = new Set<ReturnType<typeof setTimeout>>();
+
+export function clearReconcileTimers(): void {
+  for (const timer of reconcileTimers) clearTimeout(timer);
+  reconcileTimers.clear();
+}
 
 export async function refreshCalendars(db: Db): Promise<number> {
   const entries = await fetchCalendars();
@@ -15,16 +39,14 @@ export async function refreshCalendars(db: Db): Promise<number> {
   try {
     for (const decision of await fetchRecentFomc()) {
       const existing = await getFomc(db, decision.meeting_date);
-      await upsertFomc(db, decision);
-      const changed = !existing || existing.change_bps !== decision.change_bps || existing.target_high !== decision.target_high;
+      const saved = await upsertFomc(db, decision);
+      const changed =
+        !existing ||
+        existing.change_bps !== saved.change_bps ||
+        existing.target_high !== saved.target_high ||
+        (!existing.sep && saved.sep != null);
       if (!changed) continue;
-      const event: FeedEvent = {
-        type: "fomc",
-        meeting_date: decision.meeting_date,
-        created: !existing,
-        at: new Date().toISOString(),
-      };
-      feedEvents.emit("event", event);
+      emitFomcEvent(saved, !existing, "fed-calendar");
     }
     ingestErrors.delete("fomc");
   } catch (error) {
@@ -33,8 +55,37 @@ export async function refreshCalendars(db: Db): Promise<number> {
   return entries.length;
 }
 
+export async function prefetchConsensus(db: Db, provider: ConsensusProvider): Promise<number> {
+  if (!provider.enabled()) return 0;
+  try {
+    const today = new Date();
+    const from = new Date(today.getTime() - 1000 * 60 * 60 * 24 * 14).toISOString().slice(0, 10);
+    const to = new Date(today.getTime() + 1000 * 60 * 60 * 24 * 14).toISOString().slice(0, 10);
+    const points = await provider.fetch(from, to);
+    await applyConsensus(db, points, provider.name);
+    ingestErrors.delete("consensus");
+    return points.length;
+  } catch (error) {
+    ingestErrors.set("consensus", message(error));
+    return 0;
+  }
+}
+
 export async function backfillAll(db: Db, config: AppConfig, provider: ConsensusProvider): Promise<void> {
-  for (const release of ["cpi", "jobs", "ppi", "jolts", "eci", "pce", "gdp", "retail", "claims", "ism_manufacturing", "ism_services"]) {
+  await prefetchConsensus(db, provider);
+  for (const release of [
+    "cpi",
+    "jobs",
+    "ppi",
+    "jolts",
+    "eci",
+    "pce",
+    "gdp",
+    "retail",
+    "claims",
+    "ism_manufacturing",
+    "ism_services",
+  ]) {
     try {
       await ingestRelease(db, release, config, provider, "backfill");
       ingestErrors.delete(release);
@@ -44,48 +95,140 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
   }
 }
 
+export interface IngestPollOptions {
+  targetPeriod?: string;
+  scheduledAt?: string | null;
+}
+
 export async function ingestRelease(
   db: Db,
   release: string,
   config: AppConfig,
   provider: ConsensusProvider,
   mode: "backfill" | "poll",
+  options?: IngestPollOptions,
 ): Promise<PublishResult | null> {
-  const bundle = await loadBundle(release, config);
+  let bundle: SourceBundle;
+  let needsReconcile = false;
+
+  if (mode === "poll" && options?.targetPeriod) {
+    const raced = await raceReleaseForPeriod(release, options.targetPeriod, config);
+    if (!raced) return null;
+    bundle = raced.bundle;
+    needsReconcile = raced.needsReconcile;
+  } else {
+    bundle = await loadBundle(release, config);
+  }
+
   const rows = bundle.actuals.map((row) => ({
     ...row,
     source: bundle.source,
     sourceUrl: row.sourceUrl ?? bundle.sourceUrl,
   }));
   if (!rows.length) return null;
+
   let result: PublishResult | null = null;
   if (mode === "backfill") {
     await replaceHistory(db, release, rows, bundle.source);
-  } else {
-    result = await publishLatest(db, release, rows, bundle.source);
-  }
-  if (provider.enabled()) {
-    try {
-      const today = new Date();
-      const from = new Date(today.getTime() - 1000 * 60 * 60 * 24 * 45).toISOString().slice(0, 10);
-      const to = new Date(today.getTime() + 1000 * 60 * 60 * 24 * 10).toISOString().slice(0, 10);
-      const points = (await provider.fetch(from, to)).filter((point) => point.release === release);
-      await applyConsensus(db, points);
-    } catch (error) {
-      ingestErrors.set("consensus", message(error));
+    if (provider.enabled()) {
+      await prefetchConsensus(db, provider);
     }
+    return null;
   }
-  if (mode === "poll" && result?.changed && result.print) {
+
+  const capturedAt = new Date().toISOString();
+  const scheduledAt = options?.scheduledAt ?? null;
+  const lagMs = scheduledAt ? Math.max(0, Math.round(Date.parse(capturedAt) - Date.parse(scheduledAt))) : null;
+
+  result = await publishLatest(db, release, rows, bundle.source, {
+    capturedAt,
+    scheduledAt,
+    lagMs,
+  });
+
+  // Emit IMMEDIATELY without blocking on consensus HTTP requests
+  if (result.changed && result.print) {
     const event: FeedEvent = {
       type: "print",
       release,
       period: result.print.period,
       created: result.created,
-      at: new Date().toISOString(),
+      at: capturedAt,
+      headline: result.print.headline,
+      source: bundle.source,
+      lag_ms: result.print.lag_ms,
+      print: result.print,
     };
     feedEvents.emit("event", event);
   }
+
+  // If a fast-path HTML release beat the timeseries API, reconcile revisions quietly later
+  if (needsReconcile && result.created) {
+    const timer = setTimeout(() => {
+      reconcileTimers.delete(timer);
+      void loadBundle(release, config)
+        .then(async (structured) => {
+          if (!structured.actuals.length) return;
+          const fullRows = structured.actuals.map((row) => ({
+            ...row,
+            source: structured.source,
+            sourceUrl: row.sourceUrl ?? structured.sourceUrl,
+          }));
+          await publishLatest(db, release, fullRows, structured.source);
+        })
+        .catch(() => undefined);
+    }, 60_000);
+    timer.unref?.();
+    reconcileTimers.add(timer);
+  }
+
+  // Non-blocking background consensus refresh if any metric is missing consensus
+  if (provider.enabled() && result.print) {
+    const missingConsensus = Object.values(result.print.metrics).some((m) => m.consensus == null);
+    if (missingConsensus) {
+      void prefetchConsensus(db, provider);
+    }
+  }
+
   return result;
+}
+
+export async function pollFomcMeeting(
+  db: Db,
+  meetingDate: string,
+  isSep: boolean,
+): Promise<{ decision: FomcRecord | null; complete: boolean }> {
+  const decision = await fetchFomcDirect(meetingDate, isSep);
+  if (!decision) return { decision: null, complete: false };
+
+  const existing = await getFomc(db, decision.meeting_date);
+  const saved = await upsertFomc(db, decision);
+  const changed =
+    !existing ||
+    existing.change_bps !== saved.change_bps ||
+    existing.target_high !== saved.target_high ||
+    (!existing.sep && saved.sep != null);
+
+  if (changed) {
+    emitFomcEvent(saved, !existing, "fed-direct");
+  }
+
+  const complete = !isSep || saved.sep != null;
+  return { decision: saved, complete };
+}
+
+function emitFomcEvent(decision: FomcRecord, created: boolean, source: string): void {
+  const event: FeedEvent = {
+    type: "fomc",
+    meeting_date: decision.meeting_date,
+    created,
+    at: new Date().toISOString(),
+    headline: decision.headline,
+    source,
+    lag_ms: decision.lag_ms ?? null,
+    fomc: decision,
+  };
+  feedEvents.emit("event", event);
 }
 
 async function loadBundle(release: string, config: AppConfig): Promise<SourceBundle> {

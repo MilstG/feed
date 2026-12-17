@@ -4,10 +4,12 @@ import { readFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import Fastify, { type FastifyInstance } from "fastify";
 import { getConfig, type AppConfig } from "./config.js";
-import { isIsoDate, isPeriod, isPrintRelease, weekBounds, PRINT_RELEASES, RELEASES } from "./domain.js";
+import { createTradingEconomicsProvider } from "./consensus.js";
+import { isIsoDate, isPeriod, isPrintRelease, nyNow, weekBounds, PRINT_RELEASES, RELEASES } from "./domain.js";
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
-import { ingestErrors } from "./ingest.js";
+import { ingestErrors, ingestRelease, pollFomcMeeting } from "./ingest.js";
+import { schedulerStatus } from "./scheduler.js";
 import {
   addWebhook,
   deleteWebhook,
@@ -18,6 +20,7 @@ import {
   listCalendar,
   listPrints,
   listWebhooks,
+  recentLatencyStats,
   setConsensus,
   upsertCalendar,
 } from "./store.js";
@@ -45,6 +48,7 @@ export function buildServer(db: Db): FastifyInstance {
 
   app.get("/health", async () => {
     const config = getConfig();
+    const latency = await recentLatencyStats(db, 10).catch(() => []);
     return {
       ok: true,
       locked: config.apiKey === "",
@@ -58,6 +62,8 @@ export function buildServer(db: Db): FastifyInstance {
         ism: "live",
         trading_economics: config.tradingEconomicsApiKey ? "configured" : "off",
       },
+      scheduler: schedulerStatus(),
+      latency,
       ingest_errors: Object.fromEntries(ingestErrors),
     };
   });
@@ -77,6 +83,7 @@ export function buildServer(db: Db): FastifyInstance {
       "DELETE /webhooks/:id",
       "POST /admin/consensus",
       "POST /admin/calendar",
+      "POST /admin/poll/:release",
       "GET /openapi.json",
     ],
     releases: PRINT_RELEASES,
@@ -192,7 +199,14 @@ export function buildServer(db: Db): FastifyInstance {
     }
     if (!Object.keys(metrics).length) return reply.code(400).send({ error: "invalid_metrics" });
     const print = await setConsensus(db, body.release, body.period, metrics);
-    if (!print) return reply.code(404).send({ error: "not_found" });
+    if (!print) {
+      return {
+        release: body.release,
+        period: body.period,
+        metrics,
+        stored_for_upcoming: true,
+      };
+    }
     return print;
   });
 
@@ -221,6 +235,40 @@ export function buildServer(db: Db): FastifyInstance {
       },
     ]);
     return { release: body.release, period: body.period, date: body.date, time };
+  });
+
+  app.post("/admin/poll/:release", async (request, reply) => {
+    const { release } = request.params as { release: string };
+    if (!RELEASES[release]) return reply.code(404).send({ error: "unknown_release" });
+    const config = getConfig();
+    if (release === "fomc") {
+      const body = (request.body as { date?: string; sep?: boolean } | undefined) ?? {};
+      const date = body.date && isIsoDate(body.date) ? body.date : nyNow().toISODate()!;
+      const isSep = body.sep === true;
+      try {
+        const { decision, complete } = await pollFomcMeeting(db, date, isSep);
+        if (!decision) return reply.code(202).send({ release: "fomc", date, status: "not_available" });
+        return { release: "fomc", date, status: complete ? "captured" : "partial_sep_pending", decision };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const body = (request.body as { period?: string } | undefined) ?? {};
+    const targetPeriod = body.period && isPeriod(body.period) ? body.period : undefined;
+    const provider = createTradingEconomicsProvider(config);
+    try {
+      const result = await ingestRelease(db, release, config, provider, "poll", { targetPeriod });
+      if (!result) return reply.code(202).send({ release, period: targetPeriod ?? null, status: "not_available" });
+      return {
+        release,
+        status: result.changed ? "captured" : "unchanged",
+        created: result.created,
+        revised: result.revised,
+        print: result.print,
+      };
+    } catch (error) {
+      return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+    }
   });
 
   return app;
