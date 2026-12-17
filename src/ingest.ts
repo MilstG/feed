@@ -3,8 +3,8 @@ import { redact } from "./config.js";
 import type { ConsensusProvider } from "./consensus.js";
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
-import { fetchCalendars, fetchFredBackup, fetchPrimary, fetchRecentFomc, type SourceBundle } from "./sources.js";
-import { applyConsensus, ensureRuleCalendar, getFomc, publishLatest, replaceHistory, upsertCalendar, upsertFomc, type PublishResult } from "./store.js";
+import { bundledHistory, fetchCalendars, fetchFredBackup, fetchPrimary, fetchRecentFomc, type SourceBundle } from "./sources.js";
+import { applyConsensus, ensureRuleCalendar, getFomc, publishLatest, replaceHistory, upsertCalendar, upsertFomc, type HistoryRow, type PublishResult } from "./store.js";
 
 export const ingestErrors = new Map<string, string>();
 
@@ -51,12 +51,20 @@ export async function ingestRelease(
   provider: ConsensusProvider,
   mode: "backfill" | "poll",
 ): Promise<PublishResult | null> {
-  const bundle = await loadBundle(release, config);
-  const rows = bundle.actuals.map((row) => ({
+  let bundle: SourceBundle;
+  try {
+    bundle = await loadBundle(release, config);
+  } catch (error) {
+    if (mode !== "backfill") throw error;
+    await fillHistory(db, release, []);
+    throw error;
+  }
+  const rows: HistoryRow[] = bundle.actuals.map((row) => ({
     ...row,
     source: bundle.source,
     sourceUrl: row.sourceUrl ?? bundle.sourceUrl,
   }));
+  if (mode === "backfill" && rows.length < 12) await fillHistory(db, release, rows);
   if (!rows.length) return null;
   let result: PublishResult | null = null;
   if (mode === "backfill") {
@@ -86,6 +94,22 @@ export async function ingestRelease(
     feedEvents.emit("event", event);
   }
   return result;
+}
+
+// Adds the bundled FRED history under whatever the live source returned. A stored print from an official source is never replaced.
+async function fillHistory(db: Db, release: string, rows: HistoryRow[]): Promise<void> {
+  const history = await bundledHistory(release);
+  if (!history.length) return;
+  const keep = new Set(rows.map((row) => row.period));
+  const stored = await db.query<{ period: string }>(
+    "select period from release_prints where release_id = $1 and source not in ('seed', 'fred')",
+    [release],
+  );
+  for (const row of stored) keep.add(row.period);
+  const fill: HistoryRow[] = history
+    .filter((row) => !keep.has(row.period))
+    .map((row) => ({ ...row, source: "fred", sourceUrl: "https://fred.stlouisfed.org/" }));
+  if (fill.length) await replaceHistory(db, release, fill, "fred");
 }
 
 async function loadBundle(release: string, config: AppConfig): Promise<SourceBundle> {

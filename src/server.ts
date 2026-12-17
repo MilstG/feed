@@ -321,7 +321,7 @@ function allow(key: string): boolean {
 function clampLimit(value: string | undefined): number {
   const parsed = Number(value ?? 24);
   if (!Number.isFinite(parsed) || parsed < 1) return 24;
-  return Math.min(100, Math.floor(parsed));
+  return Math.min(600, Math.floor(parsed));
 }
 
 function flag(value: string): "configured" | "needs_key" {
