@@ -7,6 +7,8 @@ import type { AppConfig } from "./config.js";
 import { redact } from "./config.js";
 import { appRoot } from "./db.js";
 import { atNewYork } from "./domain.js";
+import { parseBlsNewsRelease, parseFedMonetaryRss } from "./fast-parsers.js";
+import { extractFomcStatementText } from "./fomc-diff.js";
 import { ismPeriodFromText, parseIsmReport } from "./ism.js";
 import {
   deriveBea,
@@ -33,6 +35,11 @@ import type { FomcRecord } from "./store.js";
 const execFileAsync = promisify(execFile);
 const USER_AGENT = "us-macro-feed/1.0 (personal research feed; contact via repository owner)";
 
+const NO_CACHE_HEADERS = {
+  "cache-control": "no-cache, no-store, max-age=0",
+  pragma: "no-cache",
+};
+
 const BLS_SERIES: Record<string, string[]> = {
   cpi: ["CUSR0000SA0", "CUUR0000SA0", "CUSR0000SA0L1E", "CUUR0000SA0L1E"],
   jobs: ["CES0000000001", "LNS14000000", "CES0500000003"],
@@ -43,7 +50,18 @@ const BLS_SERIES: Record<string, string[]> = {
 
 export const HISTORY_YEARS = 10;
 
-export const FRED_SERIES: Record<string, Array<{ metric: string; id: string; transform: "level" | "mom" | "yoy" | "diff"; frequency: "monthly" | "weekly" | "quarterly"; digits?: number; shiftDays?: number }>> = {
+const BLS_NEWS_SLUGS: Record<string, string> = {
+  cpi: "cpi",
+  jobs: "empsit",
+  ppi: "ppi",
+  jolts: "jolts",
+  eci: "eci",
+};
+
+export const FRED_SERIES: Record<
+  string,
+  Array<{ metric: string; id: string; transform: "level" | "mom" | "yoy" | "diff"; frequency: "monthly" | "weekly" | "quarterly"; digits?: number; shiftDays?: number }>
+> = {
   cpi: [
     { metric: "headline_mm", id: "CPIAUCSL", transform: "mom", frequency: "monthly" },
     { metric: "headline_yy", id: "CPIAUCNS", transform: "yoy", frequency: "monthly" },
@@ -86,7 +104,16 @@ export interface SourceBundle {
   actuals: Actuals[];
   source: string;
   sourceUrl: string;
+  fastPath?: boolean;
+  notModified?: boolean;
 }
+
+export interface RaceResult {
+  bundle: SourceBundle;
+  needsReconcile: boolean;
+}
+
+const dolCache = { etag: "", lastModified: "" };
 
 export async function fetchPrimary(release: string, config: AppConfig): Promise<SourceBundle> {
   switch (release) {
@@ -111,16 +138,92 @@ export async function fetchPrimary(release: string, config: AppConfig): Promise<
   }
 }
 
+export async function fetchBlsNewsRelease(release: string): Promise<SourceBundle | null> {
+  const slug = BLS_NEWS_SLUGS[release];
+  if (!slug) return null;
+  const url = `https://www.bls.gov/news.release/${slug}.nr0.htm`;
+  const html = await getText(url, true);
+  const actuals = parseBlsNewsRelease(release, html);
+  if (!actuals) return null;
+  return {
+    actuals: [actuals],
+    source: "bls-news",
+    sourceUrl: url,
+    fastPath: true,
+  };
+}
+
+/**
+ * Races all available sources for a release concurrently and resolves as soon as
+ * the FIRST source returns a bundle containing `targetPeriod`.
+ */
+export async function raceReleaseForPeriod(
+  release: string,
+  targetPeriod: string,
+  config: AppConfig,
+): Promise<RaceResult | null> {
+  const racers: Array<() => Promise<SourceBundle | null>> = [];
+
+  if (BLS_NEWS_SLUGS[release]) {
+    racers.push(() => fetchBlsNewsRelease(release));
+  }
+  racers.push(() => fetchPrimary(release, config));
+  if (FRED_SERIES[release] && config.fredApiKey) {
+    racers.push(() => fetchFredBackup(release, config));
+  }
+
+  return new Promise<RaceResult | null>((resolve, reject) => {
+    let settled = false;
+    let remaining = racers.length;
+    let anySucceeded = false;
+    let lastError: unknown = null;
+
+    if (remaining === 0) {
+      resolve(null);
+      return;
+    }
+
+    for (const run of racers) {
+      run()
+        .then((bundle) => {
+          if (settled) return;
+          anySucceeded = true;
+          if (bundle && bundle.actuals.some((row) => row.period === targetPeriod)) {
+            settled = true;
+            resolve({ bundle, needsReconcile: bundle.fastPath === true });
+            return;
+          }
+          remaining -= 1;
+          if (remaining === 0) {
+            settled = true;
+            resolve(null);
+          }
+        })
+        .catch((error: unknown) => {
+          if (settled) return;
+          lastError = error;
+          remaining -= 1;
+          if (remaining === 0) {
+            settled = true;
+            if (!anySucceeded && lastError) reject(lastError);
+            else resolve(null);
+          }
+        });
+    }
+  });
+}
+
 export async function fetchFredBackup(release: string, config: AppConfig): Promise<SourceBundle | null> {
   const specs = FRED_SERIES[release];
   if (!specs || !config.fredApiKey) return null;
   const start = `${new Date().getFullYear() - HISTORY_YEARS - 2}-01-01`;
   const series = new Map<string, FredPoint[]>();
-  for (const spec of specs) {
-    if (series.has(spec.id)) continue;
-    const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${spec.id}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&sort_order=asc&observation_start=${start}`;
-    series.set(spec.id, parseFredObservations(await getJson(url)));
-  }
+  await Promise.all(
+    [...new Set(specs.map((spec) => spec.id))].map(async (id) => {
+      const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${id}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&sort_order=asc&observation_start=${start}`;
+      series.set(id, parseFredObservations(await getJson(url, undefined, true)));
+    }),
+  );
   return { actuals: fredHistory(release, series), source: "fred", sourceUrl: "https://fred.stlouisfed.org/" };
 }
 
@@ -162,11 +265,15 @@ async function fetchBls(release: string, config: AppConfig): Promise<SourceBundl
     endyear: String(year),
   };
   if (config.blsApiKey) body.registrationkey = config.blsApiKey;
-  const payload = await getJson("https://api.bls.gov/publicAPI/v2/timeseries/data/", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const payload = await getJson(
+    "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    true,
+  );
   const status = (payload as { status?: string; message?: string[] }).status;
   if (status && status !== "REQUEST_SUCCEEDED") {
     throw new Error(`BLS ${(payload as { message?: string[] }).message?.join("; ") || status}`);
@@ -183,16 +290,17 @@ async function fetchBea(release: string, config: AppConfig): Promise<SourceBundl
   const year = new Date().getFullYear();
   const years = `${year - 2},${year - 1},${year}`;
   const tables = release === "pce" ? ["T20807", "T20804", "T20805"] : ["T10101", "T20307"];
-  const rows = [];
-  for (const table of tables) {
-    const frequency = table === "T10101" || table === "T20307" ? "Q" : "M";
-    const url =
-      `https://apps.bea.gov/api/data/?UserID=${encodeURIComponent(config.beaApiKey)}` +
-      `&method=GetData&DataSetName=NIPA&TableName=${table}&Frequency=${frequency}&Year=${years}&ResultFormat=JSON`;
-    const payload = await getJson(url);
-    rows.push(...parseBeaResponse(payload));
-  }
-  const derived = deriveBea(rows);
+  const results = await Promise.all(
+    tables.map(async (table) => {
+      const frequency = table === "T10101" || table === "T20307" ? "Q" : "M";
+      const url =
+        `https://apps.bea.gov/api/data/?UserID=${encodeURIComponent(config.beaApiKey)}` +
+        `&method=GetData&DataSetName=NIPA&TableName=${table}&Frequency=${frequency}&Year=${years}&ResultFormat=JSON`;
+      const payload = await getJson(url, undefined, true);
+      return parseBeaResponse(payload);
+    }),
+  );
+  const derived = deriveBea(results.flat());
   return {
     actuals: release === "pce" ? derived.pce : derived.gdp,
     source: "bea",
@@ -204,18 +312,21 @@ async function fetchCensus(config: AppConfig): Promise<SourceBundle> {
   if (!config.censusApiKey) throw new Error("CENSUS_API_KEY is not set");
   const year = new Date().getFullYear();
   const categories = ["44X72", "441", "444", "447", "722"];
-  const rows = [];
+  const queries: Array<{ yearValue: number; category: string }> = [];
   for (const yearValue of [year - 1, year]) {
-    for (const category of categories) {
+    for (const category of categories) queries.push({ yearValue, category });
+  }
+  const chunks = await Promise.all(
+    queries.map(async ({ yearValue, category }) => {
       const url =
         "https://api.census.gov/data/timeseries/eits/marts?get=cell_value,data_type_code,category_code,seasonally_adj,time" +
         `&time=${yearValue}&category_code=${category}&key=${encodeURIComponent(config.censusApiKey)}`;
-      const payload = await getJson(url);
-      rows.push(...parseCensusRows(payload).map((row) => ({ ...row, category: row.category || category })));
-    }
-  }
+      const payload = await getJson(url, undefined, true);
+      return parseCensusRows(payload).map((row) => ({ ...row, category: row.category || category }));
+    }),
+  );
   return {
-    actuals: deriveRetail(rows),
+    actuals: deriveRetail(chunks.flat()),
     source: "census",
     sourceUrl: "https://api.census.gov/data/timeseries/eits/marts",
   };
@@ -223,8 +334,26 @@ async function fetchCensus(config: AppConfig): Promise<SourceBundle> {
 
 async function fetchDol(): Promise<SourceBundle> {
   const url = "https://www.dol.gov/ui/data.pdf";
-  const response = await fetch(url, { headers: { "user-agent": USER_AGENT, accept: "application/pdf" }, signal: AbortSignal.timeout(20_000) });
+  const headers: Record<string, string> = {
+    "user-agent": USER_AGENT,
+    accept: "application/pdf",
+    ...NO_CACHE_HEADERS,
+  };
+  if (dolCache.etag) headers["if-none-match"] = dolCache.etag;
+  if (dolCache.lastModified) headers["if-modified-since"] = dolCache.lastModified;
+
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+  if (response.status === 304) {
+    await response.body?.cancel();
+    return { actuals: [], source: "dol", sourceUrl: url, notModified: true };
+  }
   if (!response.ok) throw new Error(`DOL claims PDF failed (${response.status})`);
+
+  const etag = response.headers.get("etag");
+  const lastModified = response.headers.get("last-modified");
+  if (etag) dolCache.etag = etag;
+  if (lastModified) dolCache.lastModified = lastModified;
+
   const bytes = Buffer.from(await response.arrayBuffer());
   const directory = await mkdtemp(join(tmpdir(), "claims-"));
   const pdfPath = join(directory, "data.pdf");
@@ -241,14 +370,20 @@ async function fetchDol(): Promise<SourceBundle> {
 
 async function fetchIsm(release: string): Promise<SourceBundle> {
   const hub = "https://www.ismworld.org/supply-management-news-and-reports/reports/ism-report-on-business/";
-  const html = await getText(hub);
+  const html = await getText(hub, true);
   const wanted = release === "ism_manufacturing" ? "manufacturing" : "services";
   const links = [...html.matchAll(/href="([^"]+)"/g)]
     .map((match) => new URL(match[1], hub).toString())
     .filter((link) => /ismworld\.org/i.test(link) && /report|pmi|rob/i.test(link));
-  const candidates = [hub, ...links].slice(0, 8);
-  for (const link of candidates) {
-    const page = link === hub ? html : await getText(link).catch(() => "");
+  const candidates = [...new Set([hub, ...links])].slice(0, 8);
+  const pages = await Promise.all(
+    candidates.map(async (link) => ({
+      link,
+      page: link === hub ? html : await getText(link, true).catch(() => ""),
+    })),
+  );
+  for (const { link, page } of pages) {
+    if (!page) continue;
     const parsed = parseIsmReport(page);
     if (!parsed || parsed.kind !== wanted) continue;
     const period = ismPeriodFromText(page, null);
@@ -298,6 +433,73 @@ export async function fetchCalendars(): Promise<CalendarEntry[]> {
   return entries;
 }
 
+/**
+ * Direct FOMC Sniper: hits deterministic statement & SEP URLs + Fed monetary RSS
+ * in parallel with no-cache headers, bypassing the slow fomccalendars.htm index page.
+ */
+export async function fetchFomcDirect(meetingDate: string, isSep: boolean): Promise<FomcRecord | null> {
+  const compact = meetingDate.replace(/-/g, "");
+  const directStatementUrl = `https://www.federalreserve.gov/newsevents/pressreleases/monetary${compact}a.htm`;
+  const directSepUrl = `https://www.federalreserve.gov/monetarypolicy/fomcprojtabl${compact}.htm`;
+  const rssUrl = "https://www.federalreserve.gov/feeds/press_monetary.xml";
+
+  // Fetch deterministic statement URL, SEP URL (if projection meeting), and RSS in parallel
+  const [directHtml, rssXml, directSepHtml] = await Promise.all([
+    getText(directStatementUrl, true, 8_000).catch(() => null),
+    getText(rssUrl, true, 8_000).catch(() => null),
+    isSep ? getText(directSepUrl, true, 8_000).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  let statementHtml = directHtml;
+  let statementUrl = directStatementUrl;
+
+  // Fallback to RSS link if the Fed used a different suffix (e.g., monetaryYYYYMMDDb.htm)
+  if (!statementHtml && rssXml) {
+    const rssItem = parseFedMonetaryRss(rssXml).find((item) => item.date === meetingDate);
+    if (rssItem && rssItem.url !== directStatementUrl) {
+      statementHtml = await getText(rssItem.url, true, 8_000).catch(() => null);
+      if (statementHtml) statementUrl = rssItem.url;
+    }
+  }
+
+  if (!statementHtml) return null;
+  const decision = parseFomcStatement(statementHtml);
+  if (!decision) return null;
+
+  let sep = directSepHtml ? parseSepTable(directSepHtml) : null;
+  if (isSep && !sep) {
+    const sepLink = /href="([^"]*fomcprojtabl[^"]+)"/i.exec(statementHtml)?.[1];
+    if (sepLink) {
+      const resolvedSepUrl = new URL(sepLink, statementUrl).toString();
+      if (resolvedSepUrl !== directSepUrl) {
+        const sepHtml = await getText(resolvedSepUrl, true, 8_000).catch(() => "");
+        sep = parseSepTable(sepHtml);
+      }
+    }
+  }
+
+  const capturedAt = new Date().toISOString();
+  const scheduledMs = atNewYork(meetingDate, "14:00").toUTC().toMillis();
+  const lagMs = Math.max(0, Math.round(Date.parse(capturedAt) - scheduledMs));
+
+  return {
+    meeting_date: meetingDate,
+    target_low: decision.targetLow,
+    target_high: decision.targetHigh,
+    change_bps: decision.changeBps,
+    vote_for: decision.voteFor,
+    vote_against: decision.voteAgainst,
+    dissents: decision.dissents,
+    statement_url: statementUrl,
+    statement_text: extractFomcStatementText(statementHtml),
+    sep,
+    released_at: atNewYork(meetingDate, "14:00").toUTC().toISO(),
+    captured_at: capturedAt,
+    lag_ms: lagMs,
+    source_url: statementUrl,
+  };
+}
+
 export async function fetchRecentFomc(): Promise<FomcRecord[]> {
   const html = await getText("https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm");
   const meetings = parseFomcCalendar(html).filter((meeting) => meeting.statementUrl);
@@ -306,50 +508,63 @@ export async function fetchRecentFomc(): Promise<FomcRecord[]> {
     const age = Date.now() - when.toUTC().toMillis();
     return age >= 0 && age < 1000 * 60 * 60 * 24 * 120;
   });
-  const decisions: FomcRecord[] = [];
-  for (const meeting of recent.slice(-4)) {
-    if (!meeting.statementUrl) continue;
-    const statementHtml = await getText(meeting.statementUrl);
-    const decision = parseFomcStatement(statementHtml);
-    if (!decision) continue;
-    let sep = null;
-    if (meeting.sep) {
-      const sepLink = /href="([^"]*fomcprojtabl[^"]+)"/i.exec(statementHtml)?.[1]
-        ?? `https://www.federalreserve.gov/monetarypolicy/fomcprojtabl${meeting.date.replace(/-/g, "")}.htm`;
-      const sepHtml = await getText(new URL(sepLink, meeting.statementUrl).toString()).catch(() => "");
-      sep = parseSepTable(sepHtml);
-    }
-    decisions.push({
-      meeting_date: meeting.date,
-      target_low: decision.targetLow,
-      target_high: decision.targetHigh,
-      change_bps: decision.changeBps,
-      vote_for: decision.voteFor,
-      vote_against: decision.voteAgainst,
-      dissents: decision.dissents,
-      statement_url: meeting.statementUrl,
-      sep,
-      released_at: atNewYork(meeting.date, "14:00").toUTC().toISO(),
-      source_url: meeting.statementUrl,
-    });
-  }
-  return decisions;
+  const results = await Promise.all(
+    recent.slice(-4).map(async (meeting): Promise<FomcRecord | null> => {
+      if (!meeting.statementUrl) return null;
+      const statementHtml = await getText(meeting.statementUrl).catch(() => "");
+      if (!statementHtml) return null;
+      const decision = parseFomcStatement(statementHtml);
+      if (!decision) return null;
+      let sep = null;
+      if (meeting.sep) {
+        const sepLink =
+          /href="([^"]*fomcprojtabl[^"]+)"/i.exec(statementHtml)?.[1] ??
+          `https://www.federalreserve.gov/monetarypolicy/fomcprojtabl${meeting.date.replace(/-/g, "")}.htm`;
+        const sepHtml = await getText(new URL(sepLink, meeting.statementUrl).toString()).catch(() => "");
+        sep = parseSepTable(sepHtml);
+      }
+      return {
+        meeting_date: meeting.date,
+        target_low: decision.targetLow,
+        target_high: decision.targetHigh,
+        change_bps: decision.changeBps,
+        vote_for: decision.voteFor,
+        vote_against: decision.voteAgainst,
+        dissents: decision.dissents,
+        statement_url: meeting.statementUrl,
+        statement_text: extractFomcStatementText(statementHtml),
+        sep,
+        released_at: atNewYork(meeting.date, "14:00").toUTC().toISO(),
+        source_url: meeting.statementUrl,
+      };
+    }),
+  );
+  return results.filter((item): item is FomcRecord => item !== null);
 }
 
-async function getJson(url: string, init?: RequestInit): Promise<unknown> {
+async function getJson(url: string, init?: RequestInit, noCache = false): Promise<unknown> {
   const response = await fetch(url, {
     ...init,
-    headers: { "user-agent": USER_AGENT, accept: "application/json", ...(init?.headers ?? {}) },
-    signal: AbortSignal.timeout(25_000),
+    headers: {
+      "user-agent": USER_AGENT,
+      accept: "application/json",
+      ...(noCache ? NO_CACHE_HEADERS : {}),
+      ...(init?.headers ?? {}),
+    },
+    signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) throw new Error(`Request failed (${response.status}) for ${redact(url)}`);
   return response.json();
 }
 
-async function getText(url: string): Promise<string> {
+async function getText(url: string, noCache = false, timeoutMs = 20_000): Promise<string> {
   const response = await fetch(url, {
-    headers: { "user-agent": USER_AGENT, accept: "text/html,application/pdf,text/calendar,*/*" },
-    signal: AbortSignal.timeout(25_000),
+    headers: {
+      "user-agent": USER_AGENT,
+      accept: "text/html,application/xml,application/pdf,text/calendar,*/*",
+      ...(noCache ? NO_CACHE_HEADERS : {}),
+    },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) throw new Error(`Request failed (${response.status}) for ${redact(url)}`);
   return response.text();

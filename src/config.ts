@@ -8,6 +8,7 @@ export interface AppConfig {
   fredApiKey: string;
   tradingEconomicsApiKey: string;
   pollIntervalMs: number;
+  burstIntervalMs: number;
   pollWindowMinutes: number;
   databaseUrl: string;
 }
@@ -19,6 +20,7 @@ function read(name: string): string {
 export function getConfig(): AppConfig {
   const windowMinutes = Number(read("POLL_WINDOW_MINUTES") || "30");
   const interval = Number(read("POLL_INTERVAL_MS") || "25000");
+  const burst = Number(read("BURST_INTERVAL_MS") || "1000");
   return {
     port: Number(read("PORT") || "8080"),
     apiKey: read("MACRO_API_KEY"),
@@ -28,7 +30,8 @@ export function getConfig(): AppConfig {
     censusApiKey: read("CENSUS_API_KEY"),
     fredApiKey: read("FRED_API_KEY"),
     tradingEconomicsApiKey: read("TRADING_ECONOMICS_API_KEY"),
-    pollIntervalMs: Number.isFinite(interval) && interval >= 5000 ? interval : 25_000,
+    pollIntervalMs: Number.isFinite(interval) && interval >= 500 ? interval : 25_000,
+    burstIntervalMs: Number.isFinite(burst) && burst >= 500 ? burst : 1_000,
     pollWindowMinutes: Number.isFinite(windowMinutes) && windowMinutes > 0 ? windowMinutes : 30,
     databaseUrl: read("DATABASE_URL"),
   };

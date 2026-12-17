@@ -144,7 +144,7 @@ A JSON list of prints is the done state.
 | Prints disappear after the next deploy | The log said `local file`. Repeat step 4. |
 | GitHub repo never appears | GitHub → Settings → Applications → Railway → Repository access → add `MilstG/feed`. |
 
-The process stays up. Each America/New_York morning it refreshes the official calendars. On a release day it polls the matching source every 25 seconds from the scheduled ET time until the new period shows up, for at most 30 minutes, then stores the print and pushes it to `GET /stream` and to signed webhooks.
+The process stays up. Each America/New_York morning it refreshes the official calendars and pre-fetches consensus before releases. On a release day it runs concurrent per-release snipers starting 2 seconds before the scheduled ET time—burst-polling every 1 second for the first minute (`BURST_INTERVAL_MS`), then 3s, 15s, and a 6-hour recovery cadence so delayed releases or FOMC statements never wait until the next day. For BLS releases it races the official `.nr0.htm` news release against the timeseries API and FRED backup; for FOMC it hits the deterministic statement and SEP URLs plus the Fed monetary RSS directly in parallel. Every print and FOMC decision is pushed inline (with computed surprises, revisions, statement diffs, and `lag_ms`) to `GET /stream` and to signed webhooks.
 
 ## Calls
 
@@ -173,11 +173,15 @@ curl -s -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
   "$BASE/admin/consensus"
 
 curl -s -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"date":"2026-12-09","sep":true}' \
+  "$BASE/admin/poll/fomc"
+
+curl -s -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
   -d '{"url":"https://example.com/macro"}' \
   "$BASE/webhooks"
 ```
 
-Webhook bodies are the JSON event. `X-Macro-Signature` is `sha256=` plus the hex HMAC-SHA256 of the raw body, keyed with `MACRO_WEBHOOK_SECRET`.
+Webhook bodies are the JSON event (including the inline `print` or `fomc` payload, `headline`, `source`, and `lag_ms`). `X-Macro-Signature` is `sha256=` plus the hex HMAC-SHA256 of the raw body, keyed with `MACRO_WEBHOOK_SECRET`.
 
 The OpenAPI document is `openapi.json` in the repo and `GET /openapi.json` on the server.
 

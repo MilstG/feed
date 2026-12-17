@@ -18,6 +18,8 @@
           "consensus": { "type": "number", "nullable": true },
           "prior": { "type": "number", "nullable": true },
           "revised_prior": { "type": "number", "nullable": true },
+          "surprise": { "type": "number", "nullable": true },
+          "revision": { "type": "number", "nullable": true },
           "unit": { "type": "string" }
         }
       },
@@ -28,7 +30,11 @@
           "name": { "type": "string" },
           "agency": { "type": "string" },
           "period": { "type": "string", "description": "Reference period: YYYY-MM, YYYY-Qn, or the claims week-ending date." },
+          "headline": { "type": "string" },
           "released_at": { "type": "string", "format": "date-time", "nullable": true },
+          "captured_at": { "type": "string", "format": "date-time", "nullable": true },
+          "scheduled_at": { "type": "string", "format": "date-time", "nullable": true },
+          "lag_ms": { "type": "integer", "nullable": true },
           "source": { "type": "string" },
           "source_url": { "type": "string", "nullable": true },
           "estimate": { "type": "string", "nullable": true, "description": "GDP vintage: advance, second, or third." },
@@ -145,6 +151,16 @@
       "post": {
         "summary": "Add or replace one calendar row. Used when an official calendar cannot be fetched.",
         "responses": { "200": { "description": "Stored." } }
+      }
+    },
+    "/admin/poll/{release}": {
+      "post": {
+        "summary": "Force an immediate live poll for a release (or fomc). Bypasses scheduler wait windows.",
+        "parameters": [{ "name": "release", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Captured or unchanged." },
+          "202": { "description": "Not yet available upstream." }
+        }
       }
     }
   }
