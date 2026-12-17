@@ -4,6 +4,7 @@ export const DASHBOARD_HTML = `<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>US Macro Feed — Live Terminal</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2358a6ff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='22 12 18 12 15 21 9 3 6 12 2 12'/%3E%3C/svg%3E" />
 <style>
   :root {
     --bg: #0b0e14; --panel: #121722; --border: #1f2736; --text: #e6edf3;
@@ -73,6 +74,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     <span class="brand">US MACRO FEED</span>
     <span class="pill"><span id="sse-dot" class="dot"></span><span id="sse-status">disconnected</span></span>
     <span class="pill" id="sniper-pill">snipers: 0</span>
+    <a class="pill" href="/status" style="color:var(--text);border-color:#2b364a;">Health &amp; Status</a>
   </div>
   <div class="auth">
     <input id="api-key" type="password" placeholder="Paste MACRO_API_KEY" autocomplete="off" />

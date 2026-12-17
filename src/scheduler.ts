@@ -5,13 +5,14 @@ import type { Db } from "./db.js";
 import { ZONE, atNewYork } from "./domain.js";
 import {
   backfillAll,
+  clearIngestError,
   clearReconcileTimers,
-  ingestErrors,
   ingestRelease,
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
   prefetchConsensus,
+  recordIngestError,
   refreshCalendars,
 } from "./ingest.js";
 import { getFomc, getFomcMinutes, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
@@ -25,22 +26,46 @@ const MEDIUM_INTERVAL_MS = 15_000;
 const RECOVERY_INTERVAL_MS = 120_000;
 
 export interface SchedulerSnapshot {
+  running: boolean;
   calendar_day: string;
   active_snipers: string[];
+  in_flight: string[];
+  today_releases_count: number;
+  last_tick_at: string | null;
+  last_calendar_refresh_at: string | null;
   last_consensus_prefetch: string | null;
+  last_speeches_poll_at: string | null;
+  backfill_status: "idle" | "running" | "done" | "error";
+  backfill_completed_at: string | null;
 }
 
 const state = {
+  running: false,
   calendarDay: "",
   activeSnipers: new Set<string>(),
+  inFlight: new Set<string>(),
+  todayReleasesCount: 0,
+  lastTickAt: null as string | null,
+  lastCalendarRefreshAt: null as string | null,
   lastConsensusPrefetch: null as string | null,
+  lastSpeechesPollAt: null as string | null,
+  backfillStatus: "idle" as "idle" | "running" | "done" | "error",
+  backfillCompletedAt: null as string | null,
 };
 
 export function schedulerStatus(): SchedulerSnapshot {
   return {
+    running: state.running,
     calendar_day: state.calendarDay,
     active_snipers: [...state.activeSnipers],
+    in_flight: [...state.inFlight],
+    today_releases_count: state.todayReleasesCount,
+    last_tick_at: state.lastTickAt,
+    last_calendar_refresh_at: state.lastCalendarRefreshAt,
     last_consensus_prefetch: state.lastConsensusPrefetch,
+    last_speeches_poll_at: state.lastSpeechesPollAt,
+    backfill_status: state.backfillStatus,
+    backfill_completed_at: state.backfillCompletedAt,
   };
 }
 
@@ -73,7 +98,9 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
   let calendarRefreshing = false;
   let todayEntries: StoredCalendarEntry[] = [];
 
-  const inFlight = new Set<string>();
+  state.running = true;
+  state.inFlight.clear();
+  const inFlight = state.inFlight;
   const nextPollAt = new Map<string, number>();
   const prefetchedSlots = new Set<string>();
 
@@ -82,7 +109,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       void tick().catch((error: unknown) => {
-        ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+        recordIngestError("scheduler", error);
       });
     }, Math.max(250, delayMs));
     timer.unref?.();
@@ -93,6 +120,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     const now = DateTime.now().setZone(ZONE);
     const nowMs = now.toMillis();
     const day = now.toISODate() ?? "";
+    state.lastTickAt = new Date().toISOString();
 
     // Daily calendar refresh in America/New_York
     if (day && day !== state.calendarDay && !calendarRefreshing) {
@@ -100,11 +128,12 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       try {
         await refreshCalendars(db);
         state.calendarDay = day;
+        state.lastCalendarRefreshAt = new Date().toISOString();
         nextPollAt.clear();
         prefetchedSlots.clear();
-        ingestErrors.delete("calendar");
+        clearIngestError("calendar");
       } catch (error) {
-        ingestErrors.set("calendar", error instanceof Error ? error.message : String(error));
+        recordIngestError("calendar", error);
       } finally {
         calendarRefreshing = false;
       }
@@ -112,6 +141,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
 
     if (day) {
       todayEntries = await listCalendar(db, day, day).catch(() => todayEntries);
+      state.todayReleasesCount = todayEntries.length;
     }
 
     let earliestNextTick = 30_000;
@@ -124,8 +154,11 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       inFlight.add(speechKey);
       nextPollAt.set(speechKey, nowMs + 5 * 60_000);
       void pollFedSpeeches(db, true)
+        .then(() => {
+          state.lastSpeechesPollAt = new Date().toISOString();
+        })
         .catch((error: unknown) => {
-          ingestErrors.set("speeches", error instanceof Error ? error.message : String(error));
+          recordIngestError("speeches", error);
         })
         .finally(() => {
           inFlight.delete(speechKey);
@@ -181,7 +214,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       // Launch per-release poll concurrently so agencies never block each other
       void runEntryPoll(db, entry, scheduled.toUTC().toISO(), config, provider)
         .catch((error: unknown) => {
-          ingestErrors.set(entry.release, error instanceof Error ? error.message : String(error));
+          recordIngestError(entry.release, error);
         })
         .finally(() => {
           inFlight.delete(key);
@@ -191,23 +224,32 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     scheduleNext(earliestNextTick);
   };
 
+  state.backfillStatus = "running";
   void backfillAll(db, config, provider)
+    .then(() => {
+      state.backfillStatus = "done";
+      state.backfillCompletedAt = new Date().toISOString();
+      clearIngestError("backfill");
+    })
     .catch((error: unknown) => {
-      ingestErrors.set("backfill", error instanceof Error ? error.message : String(error));
+      state.backfillStatus = "error";
+      recordIngestError("backfill", error);
     })
     .finally(() => {
       if (!stopped) {
         void tick().catch((error: unknown) => {
-          ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+          recordIngestError("scheduler", error);
         });
       }
     });
 
   return () => {
     stopped = true;
+    state.running = false;
     if (timer) clearTimeout(timer);
     clearReconcileTimers();
     state.activeSnipers.clear();
+    state.inFlight.clear();
   };
 }
 
@@ -235,17 +277,17 @@ async function runEntryPoll(
 ): Promise<void> {
   if (entry.release === "fomc") {
     await pollFomcMeeting(db, entry.date, entry.estimate === "sep");
-    ingestErrors.delete("fomc");
+    clearIngestError("fomc");
     return;
   }
   if (entry.release === "fomc_minutes") {
     await pollFomcMinutesMeeting(db, entry.period);
-    ingestErrors.delete("fomc_minutes");
+    clearIngestError("fomc_minutes");
     return;
   }
   await ingestRelease(db, entry.release, config, provider, "poll", {
     targetPeriod: entry.period,
     scheduledAt: scheduledIso,
   });
-  ingestErrors.delete(entry.release);
+  clearIngestError(entry.release);
 }
