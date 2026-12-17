@@ -1,0 +1,335 @@
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
+import Fastify, { type FastifyInstance } from "fastify";
+import { getConfig, type AppConfig } from "./config.js";
+import { isIsoDate, isPeriod, isPrintRelease, weekBounds, PRINT_RELEASES, RELEASES } from "./domain.js";
+import type { Db } from "./db.js";
+import { feedEvents, type FeedEvent } from "./events.js";
+import { ingestErrors } from "./ingest.js";
+import {
+  addWebhook,
+  deleteWebhook,
+  getFomc,
+  getPrint,
+  latestFomc,
+  latestPrints,
+  listCalendar,
+  listPrints,
+  listWebhooks,
+  setConsensus,
+  upsertCalendar,
+} from "./store.js";
+
+const hits = new Map<string, number[]>();
+
+export function buildServer(db: Db): FastifyInstance {
+  const app = Fastify({ logger: false, bodyLimit: 16_384 });
+
+  app.addHook("onRequest", async (request, reply) => {
+    const path = request.url.split("?")[0] ?? "";
+    if (path === "/health") return;
+    const config = getConfig();
+    if (!config.apiKey) {
+      return reply.code(503).send({
+        error: "api_locked",
+        message: "MACRO_API_KEY is not set. Every data route stays locked until that variable exists.",
+      });
+    }
+    const header = request.headers["x-api-key"];
+    const provided = Array.isArray(header) ? header[0] : header ?? "";
+    if (!keysMatch(provided, config.apiKey)) return reply.code(401).send({ error: "unauthorized" });
+    if (!allow(config.apiKey)) return reply.code(429).send({ error: "rate_limited" });
+  });
+
+  app.get("/health", async () => {
+    const config = getConfig();
+    return {
+      ok: true,
+      locked: config.apiKey === "",
+      sources: {
+        bls: config.blsApiKey ? "configured" : "degraded",
+        bea: flag(config.beaApiKey),
+        census: flag(config.censusApiKey),
+        dol: "live",
+        fred: flag(config.fredApiKey),
+        fed: "live",
+        ism: "live",
+        trading_economics: config.tradingEconomicsApiKey ? "configured" : "off",
+      },
+      ingest_errors: Object.fromEntries(ingestErrors),
+    };
+  });
+
+  app.get("/", async () => ({
+    name: "US macro feed",
+    endpoints: [
+      "GET /calendar?from=&to=",
+      "GET /prints/latest",
+      "GET /prints/:release?limit=",
+      "GET /prints/:release/:period",
+      "GET /fomc/latest",
+      "GET /fomc/:date",
+      "GET /stream",
+      "POST /webhooks",
+      "GET /webhooks",
+      "DELETE /webhooks/:id",
+      "POST /admin/consensus",
+      "POST /admin/calendar",
+      "GET /openapi.json",
+    ],
+    releases: PRINT_RELEASES,
+  }));
+
+  app.get("/openapi.json", async (_request, reply) => {
+    const spec = await readFile("openapi.json", "utf8");
+    return reply.type("application/json").send(spec);
+  });
+
+  app.get("/calendar", async (request, reply) => {
+    const query = request.query as { from?: string; to?: string };
+    const bounds = weekBounds();
+    const from = query.from || bounds.from;
+    const to = query.to || bounds.to;
+    if (!isIsoDate(from) || !isIsoDate(to) || from > to) return reply.code(400).send({ error: "invalid_range" });
+    if (Date.parse(to) - Date.parse(from) > 1000 * 60 * 60 * 24 * 400) {
+      return reply.code(400).send({ error: "range_too_large" });
+    }
+    return { from, to, timezone: "America/New_York", entries: await listCalendar(db, from, to) };
+  });
+
+  app.get("/prints/latest", async () => ({ prints: await latestPrints(db) }));
+
+  app.get("/prints/:release", async (request, reply) => {
+    const { release } = request.params as { release: string };
+    if (!isPrintRelease(release)) return reply.code(404).send({ error: "unknown_release" });
+    const limit = clampLimit((request.query as { limit?: string }).limit);
+    return { release, prints: await listPrints(db, release, limit) };
+  });
+
+  app.get("/prints/:release/:period", async (request, reply) => {
+    const { release, period } = request.params as { release: string; period: string };
+    if (!isPrintRelease(release) || !isPeriod(period)) return reply.code(404).send({ error: "not_found" });
+    const print = await getPrint(db, release, period);
+    if (!print) return reply.code(404).send({ error: "not_found" });
+    return print;
+  });
+
+  app.get("/fomc/latest", async (_request, reply) => {
+    const decision = await latestFomc(db);
+    if (!decision) return reply.code(404).send({ error: "not_found" });
+    return decision;
+  });
+
+  app.get("/fomc/:date", async (request, reply) => {
+    const { date } = request.params as { date: string };
+    if (!isIsoDate(date)) return reply.code(404).send({ error: "not_found" });
+    const decision = await getFomc(db, date);
+    if (!decision) return reply.code(404).send({ error: "not_found" });
+    return decision;
+  });
+
+  app.get("/stream", async (request, reply) => {
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+    reply.raw.write(": open\n\n");
+    const send = (event: FeedEvent) => {
+      reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    };
+    feedEvents.on("event", send);
+    const heartbeat = setInterval(() => reply.raw.write(": heartbeat\n\n"), 15_000);
+    request.raw.on("close", () => {
+      clearInterval(heartbeat);
+      feedEvents.off("event", send);
+    });
+  });
+
+  app.post("/webhooks", async (request, reply) => {
+    const config = getConfig();
+    if (!config.webhookSecret) {
+      return reply.code(503).send({ error: "webhook_secret_missing", message: "Set MACRO_WEBHOOK_SECRET." });
+    }
+    const url = (request.body as { url?: string } | undefined)?.url ?? "";
+    try {
+      await assertPublicHttps(url);
+    } catch (error) {
+      return reply.code(400).send({ error: "invalid_url", message: error instanceof Error ? error.message : "invalid url" });
+    }
+    const existing = await listWebhooks(db);
+    if (existing.length >= 20) return reply.code(409).send({ error: "webhook_limit" });
+    const id = randomUUID();
+    try {
+      await addWebhook(db, id, url);
+    } catch {
+      return reply.code(409).send({ error: "duplicate_url" });
+    }
+    return reply.code(201).send({ id, url });
+  });
+
+  app.get("/webhooks", async () => ({ webhooks: await listWebhooks(db) }));
+
+  app.delete("/webhooks/:id", async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const removed = await deleteWebhook(db, id);
+    if (!removed) return reply.code(404).send({ error: "not_found" });
+    return { deleted: id };
+  });
+
+  app.post("/admin/consensus", async (request, reply) => {
+    const body = request.body as { release?: string; period?: string; metrics?: Record<string, number> } | undefined;
+    if (!body?.release || !isPrintRelease(body.release) || !body.period || !isPeriod(body.period) || !body.metrics) {
+      return reply.code(400).send({ error: "invalid_body" });
+    }
+    const metrics: Record<string, number> = {};
+    for (const [metric, value] of Object.entries(body.metrics)) {
+      if (!RELEASES[body.release].metrics[metric] || typeof value !== "number" || !Number.isFinite(value)) continue;
+      metrics[metric] = value;
+    }
+    if (!Object.keys(metrics).length) return reply.code(400).send({ error: "invalid_metrics" });
+    const print = await setConsensus(db, body.release, body.period, metrics);
+    if (!print) return reply.code(404).send({ error: "not_found" });
+    return print;
+  });
+
+  app.post("/admin/calendar", async (request, reply) => {
+    const body = request.body as {
+      release?: string;
+      period?: string;
+      date?: string;
+      time?: string;
+      agency?: string;
+      estimate?: string | null;
+    } | undefined;
+    if (!body?.release || !RELEASES[body.release] || !body.period || !isPeriod(body.period) || !body.date || !isIsoDate(body.date)) {
+      return reply.code(400).send({ error: "invalid_body" });
+    }
+    const time = body.time && /^\d{2}:\d{2}$/.test(body.time) ? body.time : RELEASES[body.release].time;
+    await upsertCalendar(db, [
+      {
+        release: body.release,
+        period: body.period,
+        date: body.date,
+        time,
+        agency: body.agency || RELEASES[body.release].agency,
+        estimate: body.estimate ?? null,
+        sourceUrl: "admin",
+      },
+    ]);
+    return { release: body.release, period: body.period, date: body.date, time };
+  });
+
+  return app;
+}
+
+export async function deliverWebhooks(db: Db, secret: string, event: FeedEvent): Promise<void> {
+  if (!secret) return;
+  const hooks = await listWebhooks(db);
+  const body = JSON.stringify(event);
+  const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  await Promise.all(
+    hooks.map(async (hook) => {
+      try {
+        await postSigned(hook.url, body, signature);
+      } catch {
+        // Delivery is best-effort. The print is already stored.
+      }
+    }),
+  );
+}
+
+async function postSigned(url: string, body: string, signature: string): Promise<void> {
+  let current = await assertPublicHttps(url);
+  for (let hop = 0; hop < 3; hop += 1) {
+    const response = await fetch(current, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        "content-type": "application/json",
+        "x-macro-signature": signature,
+        "user-agent": "us-macro-feed/1.0",
+      },
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      await response.body?.cancel();
+      if (!location) return;
+      current = await assertPublicHttps(new URL(location, current).toString());
+      continue;
+    }
+    await response.body?.cancel();
+    return;
+  }
+}
+
+export async function assertPublicHttps(raw: string): Promise<URL> {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "https:") throw new Error("Webhook URL must use https");
+  if (parsed.username || parsed.password) throw new Error("Webhook URL cannot include credentials");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error("Webhook host is not public");
+  }
+  const addresses = isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
+  if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) {
+    throw new Error("Webhook host does not resolve to a public address");
+  }
+  return parsed;
+}
+
+function isPrivateAddress(ip: string): boolean {
+  const normalized = ip.toLowerCase();
+  if (normalized === "::1" || normalized.startsWith("fc") || normalized.startsWith("fd") || normalized.startsWith("fe80:")) return true;
+  if (!normalized.includes(".")) return false;
+  const [a, b] = normalized.split(".").map(Number);
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function keysMatch(provided: string, expected: string): boolean {
+  const left = Buffer.from(provided);
+  const right = Buffer.from(expected);
+  if (left.length !== right.length) {
+    timingSafeEqual(left, left);
+    return false;
+  }
+  return timingSafeEqual(left, right);
+}
+
+function allow(key: string): boolean {
+  const now = Date.now();
+  const recent = (hits.get(key) ?? []).filter((stamp) => now - stamp < 60_000);
+  if (recent.length >= 180) {
+    hits.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  hits.set(key, recent);
+  return true;
+}
+
+function clampLimit(value: string | undefined): number {
+  const parsed = Number(value ?? 24);
+  if (!Number.isFinite(parsed) || parsed < 1) return 24;
+  return Math.min(100, Math.floor(parsed));
+}
+
+function flag(value: string): "configured" | "needs_key" {
+  return value ? "configured" : "needs_key";
+}
+
+export function signatureFor(secret: string, body: string): string {
+  return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+}
+
+export type { AppConfig };

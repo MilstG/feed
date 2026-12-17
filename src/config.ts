@@ -1,0 +1,42 @@
+export interface AppConfig {
+  port: number;
+  apiKey: string;
+  webhookSecret: string;
+  blsApiKey: string;
+  beaApiKey: string;
+  censusApiKey: string;
+  fredApiKey: string;
+  tradingEconomicsApiKey: string;
+  pollIntervalMs: number;
+  pollWindowMinutes: number;
+  databaseUrl: string;
+}
+
+function read(name: string): string {
+  return process.env[name]?.trim() ?? "";
+}
+
+export function getConfig(): AppConfig {
+  const windowMinutes = Number(read("POLL_WINDOW_MINUTES") || "30");
+  const interval = Number(read("POLL_INTERVAL_MS") || "25000");
+  return {
+    port: Number(read("PORT") || "8080"),
+    apiKey: read("MACRO_API_KEY"),
+    webhookSecret: read("MACRO_WEBHOOK_SECRET"),
+    blsApiKey: read("BLS_API_KEY"),
+    beaApiKey: read("BEA_API_KEY"),
+    censusApiKey: read("CENSUS_API_KEY"),
+    fredApiKey: read("FRED_API_KEY"),
+    tradingEconomicsApiKey: read("TRADING_ECONOMICS_API_KEY"),
+    pollIntervalMs: Number.isFinite(interval) && interval >= 5000 ? interval : 25_000,
+    pollWindowMinutes: Number.isFinite(windowMinutes) && windowMinutes > 0 ? windowMinutes : 30,
+    databaseUrl: read("DATABASE_URL"),
+  };
+}
+
+export function redact(value: string): string {
+  return value.replace(
+    /([?&](?:registrationkey|UserID|api_key|apiKey|key|c)=)[^&\s]+/gi,
+    "$1***",
+  );
+}

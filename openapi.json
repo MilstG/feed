@@ -1,0 +1,151 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "US macro feed",
+    "version": "1.0.0",
+    "description": "Release calendar and actual, consensus, and prior prints for the major US macro releases. Send the API key in the X-Api-Key header. GET /health is the only route that answers without it, and it returns no print data."
+  },
+  "servers": [{ "url": "/" }],
+  "components": {
+    "securitySchemes": {
+      "apiKey": { "type": "apiKey", "in": "header", "name": "X-Api-Key" }
+    },
+    "schemas": {
+      "Metric": {
+        "type": "object",
+        "properties": {
+          "actual": { "type": "number", "nullable": true },
+          "consensus": { "type": "number", "nullable": true },
+          "prior": { "type": "number", "nullable": true },
+          "revised_prior": { "type": "number", "nullable": true },
+          "unit": { "type": "string" }
+        }
+      },
+      "Print": {
+        "type": "object",
+        "properties": {
+          "release": { "type": "string" },
+          "name": { "type": "string" },
+          "agency": { "type": "string" },
+          "period": { "type": "string", "description": "Reference period: YYYY-MM, YYYY-Qn, or the claims week-ending date." },
+          "released_at": { "type": "string", "format": "date-time", "nullable": true },
+          "source": { "type": "string" },
+          "source_url": { "type": "string", "nullable": true },
+          "estimate": { "type": "string", "nullable": true, "description": "GDP vintage: advance, second, or third." },
+          "metrics": { "type": "object", "additionalProperties": { "$ref": "#/components/schemas/Metric" } }
+        }
+      }
+    }
+  },
+  "security": [{ "apiKey": [] }],
+  "paths": {
+    "/health": {
+      "get": {
+        "security": [],
+        "summary": "Liveness and which source keys are configured. No print data.",
+        "responses": { "200": { "description": "Service is up." } }
+      }
+    },
+    "/calendar": {
+      "get": {
+        "summary": "Release calendar. Defaults to the current Monday-Friday week in America/New_York.",
+        "parameters": [
+          { "name": "from", "in": "query", "schema": { "type": "string", "format": "date" } },
+          { "name": "to", "in": "query", "schema": { "type": "string", "format": "date" } }
+        ],
+        "responses": { "200": { "description": "Calendar entries." } }
+      }
+    },
+    "/prints/latest": {
+      "get": {
+        "summary": "Latest stored print for each release.",
+        "responses": { "200": { "description": "Prints." } }
+      }
+    },
+    "/prints/{release}": {
+      "get": {
+        "summary": "Recent prints for one release.",
+        "parameters": [
+          { "name": "release", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }
+        ],
+        "responses": { "200": { "description": "Prints, newest period first." } }
+      }
+    },
+    "/prints/{release}/{period}": {
+      "get": {
+        "summary": "One print: actual, consensus, prior, and revised prior.",
+        "parameters": [
+          { "name": "release", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "period", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": { "200": { "description": "Print.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Print" } } } } }
+      }
+    },
+    "/fomc/latest": {
+      "get": {
+        "summary": "Latest stored FOMC decision, including SEP medians when that meeting published them.",
+        "responses": { "200": { "description": "Decision." } }
+      }
+    },
+    "/fomc/{date}": {
+      "get": {
+        "summary": "FOMC decision for a meeting date.",
+        "parameters": [{ "name": "date", "in": "path", "required": true, "schema": { "type": "string", "format": "date" } }],
+        "responses": { "200": { "description": "Decision." } }
+      }
+    },
+    "/stream": {
+      "get": {
+        "summary": "Server-sent events. Each print or FOMC decision emits an event.",
+        "responses": { "200": { "description": "text/event-stream" } }
+      }
+    },
+    "/webhooks": {
+      "get": { "summary": "List webhook subscriptions.", "responses": { "200": { "description": "Subscriptions." } } },
+      "post": {
+        "summary": "Register an https URL. Payloads are signed with X-Macro-Signature: sha256=<hmac of the body> using MACRO_WEBHOOK_SECRET.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["url"], "properties": { "url": { "type": "string", "format": "uri" } } } } }
+        },
+        "responses": { "201": { "description": "Created." } }
+      }
+    },
+    "/webhooks/{id}": {
+      "delete": {
+        "summary": "Remove a webhook.",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Deleted." } }
+      }
+    },
+    "/admin/consensus": {
+      "post": {
+        "summary": "Set consensus for a release. Overrides the Trading Economics provider.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["release", "period", "metrics"],
+                "properties": {
+                  "release": { "type": "string" },
+                  "period": { "type": "string" },
+                  "metrics": { "type": "object", "additionalProperties": { "type": "number" } }
+                }
+              }
+            }
+          }
+        },
+        "responses": { "200": { "description": "Updated print." } }
+      }
+    },
+    "/admin/calendar": {
+      "post": {
+        "summary": "Add or replace one calendar row. Used when an official calendar cannot be fetched.",
+        "responses": { "200": { "description": "Stored." } }
+      }
+    }
+  }
+}
