@@ -350,9 +350,15 @@ async function fetchDol(): Promise<SourceBundle> {
 }
 
 async function fetchIsm(release: string): Promise<SourceBundle> {
+  const wanted = release === "ism_manufacturing" ? "manufacturing" : "services";
+
+  // 1. Primary: Official ISM press releases on PR Newswire (no CAPTCHA, structured AT A GLANCE tables)
+  const prnBundle = await fetchIsmFromPrNewswire(wanted).catch(() => null);
+  if (prnBundle) return prnBundle;
+
+  // 2. Fallback: ismworld.org Report On Business hub
   const hub = "https://www.ismworld.org/supply-management-news-and-reports/reports/ism-report-on-business/";
   const html = await getText(hub, true);
-  const wanted = release === "ism_manufacturing" ? "manufacturing" : "services";
   const links = [...html.matchAll(/href="([^"]+)"/g)]
     .map((match) => new URL(match[1], hub).toString())
     .filter((link) => /ismworld\.org/i.test(link) && /report|pmi|rob/i.test(link));
@@ -374,6 +380,46 @@ async function fetchIsm(release: string): Promise<SourceBundle> {
     return { actuals: [{ period, values }], source: "ism", sourceUrl: link };
   }
   throw new Error("ISM release page did not match the Report On Business parser");
+}
+
+async function fetchIsmFromPrNewswire(wanted: "manufacturing" | "services"): Promise<SourceBundle | null> {
+  const newsroom = "https://www.prnewswire.com/news/institute-for-supply-management/";
+  const html = await getText(newsroom, true);
+  const pattern =
+    wanted === "manufacturing"
+      ? /href="(\/news-releases\/[^"]*manufacturing-pmi[^"]*\.html)"/gi
+      : /href="(\/news-releases\/[^"]*services-pmi[^"]*\.html)"/gi;
+  const links = [...new Set([...html.matchAll(pattern)].map((m) => new URL(m[1], newsroom).toString()))].slice(0, 3);
+  if (!links.length) return null;
+
+  const pages = await Promise.all(
+    links.map(async (link) => ({
+      link,
+      page: await getText(link, true).catch(() => ""),
+    })),
+  );
+
+  const actuals: Actuals[] = [];
+  const seenPeriods = new Set<string>();
+  let primaryUrl = links[0];
+
+  for (const { link, page } of pages) {
+    if (!page) continue;
+    const parsed = parseIsmReport(page);
+    if (!parsed || parsed.kind !== wanted) continue;
+    const period = ismPeriodFromText(page, null);
+    if (!period || seenPeriods.has(period)) continue;
+    const values: Record<string, number> = {};
+    for (const [metric, value] of Object.entries(parsed.metrics)) if (value != null) values[metric] = value;
+    if (!Object.keys(values).length) continue;
+    if (!actuals.length) primaryUrl = link;
+    seenPeriods.add(period);
+    actuals.push({ period, values, sourceUrl: link });
+  }
+
+  if (!actuals.length) return null;
+  actuals.sort((a, b) => a.period.localeCompare(b.period));
+  return { actuals, source: "ism-prnewswire", sourceUrl: primaryUrl };
 }
 
 export async function fetchCalendars(): Promise<CalendarEntry[]> {

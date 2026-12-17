@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { mapTradingEconomics, referencePeriod } from "../src/consensus.js";
 import { atNewYork, claimsReleaseDates, inPollWindow, ruleCalendar } from "../src/domain.js";
-import { parseIsmReport } from "../src/ism.js";
+import { ismPeriodFromText, parseIsmReport } from "../src/ism.js";
 import {
   deriveBea,
   deriveCpi,
@@ -251,6 +251,39 @@ describe("ISM", () => {
     const services = parseIsmReport(`<p>The Services PMI® registered 52.6 percent.</p>`);
     expect(services?.kind).toBe("services");
     expect(services?.metrics.headline).toBe(52.6);
+  });
+
+  it("parses PR Newswire AT A GLANCE summary tables for manufacturing and services", () => {
+    const mfgHtml = `
+      <title>Manufacturing PMI&reg; at 55.4%; November 2026 ISM&reg; Manufacturing PMI&reg; Report</title>
+      <table>
+        <tr><td>Index</td><td>Series Index Nov</td><td>Series Index Oct</td></tr>
+        <tr><td>Manufacturing PMI&reg;</td><td>55.4</td><td>55.5</td></tr>
+        <tr><td>New Orders</td><td>56.9</td><td>55.5</td></tr>
+        <tr><td>Employment</td><td>54.2</td><td>52.4</td></tr>
+        <tr><td>Prices</td><td>70.2</td><td>75.2</td></tr>
+      </table>
+    `;
+    expect(parseIsmReport(mfgHtml)).toEqual({
+      kind: "manufacturing",
+      metrics: { headline: 55.4, prices: 70.2, new_orders: 56.9, employment: 54.2 },
+    });
+    expect(ismPeriodFromText(mfgHtml, null)).toBe("2026-11");
+
+    const svcHtml = `
+      <title>Services PMI&reg; at 55.8%; November 2026 ISM&reg; Services PMI&reg; Report</title>
+      <table>
+        <tr><td>Services PMI&reg;</td><td>55.8</td><td>54.5</td><td>+1.3</td><td>Growing</td><td>Faster</td><td>29</td><td>55.4</td></tr>
+        <tr><td>New Orders</td><td>61.9</td><td>55.9</td><td>+6.0</td><td>Growing</td><td>Faster</td><td>18</td><td>56.9</td></tr>
+        <tr><td>Employment</td><td>48.9</td><td>51.4</td><td>-2.5</td><td>Contracting</td><td>From Growing</td><td>1</td><td>54.2</td></tr>
+        <tr><td>Prices</td><td>68.5</td><td>73.0</td><td>-4.5</td><td>Increasing</td><td>Slower</td><td>114</td><td>70.2</td></tr>
+      </table>
+    `;
+    expect(parseIsmReport(svcHtml)).toEqual({
+      kind: "services",
+      metrics: { headline: 55.8, prices: 68.5, new_orders: 61.9, employment: 48.9 },
+    });
+    expect(ismPeriodFromText(svcHtml, null)).toBe("2026-11");
   });
 });
 
