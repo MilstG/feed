@@ -2,51 +2,176 @@ import { DateTime } from "luxon";
 import type { AppConfig } from "./config.js";
 import { createTradingEconomicsProvider } from "./consensus.js";
 import type { Db } from "./db.js";
-import { ZONE, inPollWindow } from "./domain.js";
-import { feedEvents, type FeedEvent } from "./events.js";
-import { backfillAll, ingestErrors, ingestRelease, refreshCalendars } from "./ingest.js";
-import { fetchRecentFomc } from "./sources.js";
-import { getFomc, getPrint, listCalendar, upsertFomc } from "./store.js";
+import { ZONE, atNewYork } from "./domain.js";
+import {
+  backfillAll,
+  clearReconcileTimers,
+  ingestErrors,
+  ingestRelease,
+  pollFomcMeeting,
+  prefetchConsensus,
+  refreshCalendars,
+} from "./ingest.js";
+import { getFomc, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
+
+const PRE_WINDOW_MS = 2_000;
+const BURST_DURATION_MS = 60_000;
+const FAST_DURATION_MS = 5 * 60_000;
+const RECOVERY_DURATION_MS = 6 * 60 * 60_000;
+const FAST_INTERVAL_MS = 3_000;
+const MEDIUM_INTERVAL_MS = 15_000;
+const RECOVERY_INTERVAL_MS = 120_000;
+
+export interface SchedulerSnapshot {
+  calendar_day: string;
+  active_snipers: string[];
+  last_consensus_prefetch: string | null;
+}
+
+const state = {
+  calendarDay: "",
+  activeSnipers: new Set<string>(),
+  lastConsensusPrefetch: null as string | null,
+};
+
+export function schedulerStatus(): SchedulerSnapshot {
+  return {
+    calendar_day: state.calendarDay,
+    active_snipers: [...state.activeSnipers],
+    last_consensus_prefetch: state.lastConsensusPrefetch,
+  };
+}
+
+/**
+ * Computes the adaptive polling delay (in ms) for a release given elapsed ms
+ * since its scheduled ET release instant. Returns null outside the active window.
+ *
+ * - T-2s .. T+60s:   burstIntervalMs (default 1000ms)
+ * - T+60s .. T+5m:   3000ms
+ * - T+5m .. T+window: 15000ms
+ * - T+window .. T+6h: 120000ms (recovery mode so delayed releases / FOMC never wait until tomorrow)
+ */
+export function nextPollDelayMs(
+  msSinceRelease: number,
+  config: Pick<AppConfig, "burstIntervalMs" | "pollWindowMinutes">,
+): number | null {
+  if (msSinceRelease < -PRE_WINDOW_MS) return null;
+  if (msSinceRelease >= RECOVERY_DURATION_MS) return null;
+  if (msSinceRelease < BURST_DURATION_MS) return config.burstIntervalMs;
+  if (msSinceRelease < FAST_DURATION_MS) return FAST_INTERVAL_MS;
+  const primaryWindowMs = Math.max(FAST_DURATION_MS, config.pollWindowMinutes * 60_000);
+  if (msSinceRelease < primaryWindowMs) return MEDIUM_INTERVAL_MS;
+  return RECOVERY_INTERVAL_MS;
+}
 
 export function startScheduler(db: Db, config: AppConfig): () => void {
   const provider = createTradingEconomicsProvider(config);
-  let running = false;
-  let calendarDay = "";
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let calendarRefreshing = false;
+  let todayEntries: StoredCalendarEntry[] = [];
+
+  const inFlight = new Set<string>();
+  const nextPollAt = new Map<string, number>();
+  const prefetchedSlots = new Set<string>();
+
+  const scheduleNext = (delayMs: number) => {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      void tick().catch((error: unknown) => {
+        ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+      });
+    }, Math.max(250, delayMs));
+    timer.unref?.();
+  };
 
   const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      const now = DateTime.now().setZone(ZONE);
-      const day = now.toISODate() ?? "";
-      if (day && day !== calendarDay) {
-        try {
-          await refreshCalendars(db);
-          calendarDay = day;
-          ingestErrors.delete("calendar");
-        } catch (error) {
-          ingestErrors.set("calendar", error instanceof Error ? error.message : String(error));
-        }
+    if (stopped) return;
+    const now = DateTime.now().setZone(ZONE);
+    const nowMs = now.toMillis();
+    const day = now.toISODate() ?? "";
+
+    // Daily calendar refresh in America/New_York
+    if (day && day !== state.calendarDay && !calendarRefreshing) {
+      calendarRefreshing = true;
+      try {
+        await refreshCalendars(db);
+        state.calendarDay = day;
+        nextPollAt.clear();
+        prefetchedSlots.clear();
+        ingestErrors.delete("calendar");
+      } catch (error) {
+        ingestErrors.set("calendar", error instanceof Error ? error.message : String(error));
+      } finally {
+        calendarRefreshing = false;
       }
-      const entries = await listCalendar(db, day, day);
-      for (const entry of entries) {
-        if (!inPollWindow(now, entry.date, entry.time, config.pollWindowMinutes)) continue;
-        if (entry.release === "fomc") {
-          await pollFomc(db);
-          continue;
-        }
-        const existing = await getPrint(db, entry.release, entry.period);
-        if (existing && existing.source !== "seed") continue;
-        try {
-          await ingestRelease(db, entry.release, config, provider, "poll");
-          ingestErrors.delete(entry.release);
-        } catch (error) {
-          ingestErrors.set(entry.release, error instanceof Error ? error.message : String(error));
-        }
-      }
-    } finally {
-      running = false;
     }
+
+    if (day) {
+      todayEntries = await listCalendar(db, day, day).catch(() => todayEntries);
+    }
+
+    let earliestNextTick = 30_000;
+    state.activeSnipers.clear();
+
+    for (const entry of todayEntries) {
+      const scheduled = atNewYork(entry.date, entry.time);
+      const scheduledMs = scheduled.toUTC().toMillis();
+      const msSinceRelease = nowMs - scheduledMs;
+      const key = `${entry.release}:${entry.period}`;
+
+      // Pre-fetch consensus at T-60m and T-5m (outside the release hot path)
+      if (provider.enabled() && msSinceRelease < 0) {
+        const minutesBefore = -msSinceRelease / 60_000;
+        const slot =
+          minutesBefore <= 5 ? `${day}:${entry.time}:5m` : minutesBefore <= 60 ? `${day}:${entry.time}:60m` : null;
+        if (slot && !prefetchedSlots.has(slot)) {
+          prefetchedSlots.add(slot);
+          void prefetchConsensus(db, provider).then(() => {
+            state.lastConsensusPrefetch = new Date().toISOString();
+          });
+        }
+      }
+
+      // If release is approaching soon, wake up right before T-2s
+      if (msSinceRelease < -PRE_WINDOW_MS) {
+        const msUntilStart = -PRE_WINDOW_MS - msSinceRelease;
+        if (msUntilStart < earliestNextTick) earliestNextTick = msUntilStart;
+        continue;
+      }
+
+      const delay = nextPollDelayMs(msSinceRelease, config);
+      if (delay == null) continue;
+
+      // Check if already captured before firing another poll
+      const captured = await isEntryCaptured(db, entry);
+      if (captured) continue;
+
+      state.activeSnipers.add(key);
+
+      const allowedAt = nextPollAt.get(key) ?? 0;
+      if (inFlight.has(key) || nowMs < allowedAt) {
+        const remaining = Math.max(250, allowedAt - nowMs);
+        if (remaining < earliestNextTick) earliestNextTick = remaining;
+        continue;
+      }
+
+      inFlight.add(key);
+      nextPollAt.set(key, nowMs + delay);
+      if (delay < earliestNextTick) earliestNextTick = delay;
+
+      // Launch per-release poll concurrently so agencies never block each other
+      void runEntryPoll(db, entry, scheduled.toUTC().toISO(), config, provider)
+        .catch((error: unknown) => {
+          ingestErrors.set(entry.release, error instanceof Error ? error.message : String(error));
+        })
+        .finally(() => {
+          inFlight.delete(key);
+        });
+    }
+
+    scheduleNext(earliestNextTick);
   };
 
   void backfillAll(db, config, provider)
@@ -54,32 +179,47 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       ingestErrors.set("backfill", error instanceof Error ? error.message : String(error));
     })
     .finally(() => {
-      void tick().catch((error: unknown) => {
-        ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
-      });
+      if (!stopped) {
+        void tick().catch((error: unknown) => {
+          ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+        });
+      }
     });
-  const timer = setInterval(() => {
-    void tick().catch((error: unknown) => {
-      ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
-    });
-  }, config.pollIntervalMs);
-  timer.unref?.();
-  return () => clearInterval(timer);
+
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    clearReconcileTimers();
+    state.activeSnipers.clear();
+  };
 }
 
-async function pollFomc(db: Db): Promise<void> {
-  const decisions = await fetchRecentFomc();
-  for (const decision of decisions) {
-    const existing = await getFomc(db, decision.meeting_date);
-    await upsertFomc(db, decision);
-    const changed = !existing || existing.change_bps !== decision.change_bps || existing.target_high !== decision.target_high;
-    if (!changed) continue;
-    const event: FeedEvent = {
-      type: "fomc",
-      meeting_date: decision.meeting_date,
-      created: !existing,
-      at: new Date().toISOString(),
-    };
-    feedEvents.emit("event", event);
+async function isEntryCaptured(db: Db, entry: StoredCalendarEntry): Promise<boolean> {
+  if (entry.release === "fomc") {
+    const existing = await getFomc(db, entry.date);
+    if (!existing) return false;
+    const isSep = entry.estimate === "sep";
+    return !isSep || existing.sep != null;
   }
+  const existing = await getPrint(db, entry.release, entry.period);
+  return Boolean(existing && existing.source !== "seed");
+}
+
+async function runEntryPoll(
+  db: Db,
+  entry: StoredCalendarEntry,
+  scheduledIso: string | null,
+  config: AppConfig,
+  provider: ReturnType<typeof createTradingEconomicsProvider>,
+): Promise<void> {
+  if (entry.release === "fomc") {
+    await pollFomcMeeting(db, entry.date, entry.estimate === "sep");
+    ingestErrors.delete("fomc");
+    return;
+  }
+  await ingestRelease(db, entry.release, config, provider, "poll", {
+    targetPeriod: entry.period,
+    scheduledAt: scheduledIso,
+  });
+  ingestErrors.delete(entry.release);
 }

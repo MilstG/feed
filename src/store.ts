@@ -7,16 +7,20 @@ import {
   comparePeriods,
   isPrintRelease,
   previousPeriod,
+  roundTo,
   ruleCalendar,
   type ReleaseDef,
 } from "./domain.js";
-import { deriveBlsRelease, type Actuals, type CalendarEntry } from "./parsers.js";
+import { computeSepDeltas, diffFomcStatements, type FomcStatementDiff, type SepDeltas } from "./fomc-diff.js";
+import { deriveBlsRelease, type Actuals, type CalendarEntry, type SepMedians } from "./parsers.js";
 
 export interface MetricValue {
   actual: number | null;
   consensus: number | null;
   prior: number | null;
   revised_prior: number | null;
+  surprise: number | null;
+  revision: number | null;
   unit: string;
 }
 
@@ -25,7 +29,11 @@ export interface PrintRecord {
   name: string;
   agency: string;
   period: string;
+  headline: string;
   released_at: string | null;
+  captured_at: string | null;
+  scheduled_at: string | null;
+  lag_ms: number | null;
   source: string;
   source_url: string | null;
   estimate: string | null;
@@ -47,6 +55,7 @@ export interface StoredCalendarEntry {
 
 export interface FomcRecord {
   meeting_date: string;
+  headline?: string;
   target_low: number | null;
   target_high: number | null;
   change_bps: number | null;
@@ -54,8 +63,13 @@ export interface FomcRecord {
   vote_against: number | null;
   dissents: string[];
   statement_url: string | null;
+  statement_text?: string | null;
+  statement_diff?: FomcStatementDiff | null;
   sep: unknown;
+  sep_deltas?: SepDeltas | null;
   released_at: string | null;
+  captured_at?: string | null;
+  lag_ms?: number | null;
   source_url: string | null;
 }
 
@@ -254,11 +268,18 @@ export interface PublishResult {
   print: PrintRecord | null;
 }
 
+export interface CaptureMeta {
+  capturedAt?: string | null;
+  scheduledAt?: string | null;
+  lagMs?: number | null;
+}
+
 export async function publishLatest(
   db: Db,
   release: string,
   rows: HistoryRow[],
   source: string,
+  meta?: CaptureMeta,
 ): Promise<PublishResult> {
   const ordered = [...rows].sort((a, b) => comparePeriods(a.period, b.period));
   const latest = ordered.at(-1);
@@ -271,7 +292,8 @@ export async function publishLatest(
       [release],
     );
     const already = storedLatest[0]?.period === latest.period;
-    const storedPrevious = previous ? await metricMap(query, release, previous.period) : {};
+    const priorPeriod = previous?.period ?? previousPeriod(latest.period);
+    const storedPrevious = priorPeriod ? await metricMap(query, release, priorPeriod) : {};
     let revised = false;
     if (!already && previous) {
       for (const [metric, value] of Object.entries(previous.values)) {
@@ -293,11 +315,17 @@ export async function publishLatest(
         if (existingLatest[metric] !== value) changed = true;
       }
     }
+    const capturedAt = meta?.capturedAt ?? new Date().toISOString();
+    const scheduledAt = meta?.scheduledAt ?? null;
+    const lagMs = meta?.lagMs ?? (scheduledAt ? Math.max(0, Math.round(Date.parse(capturedAt) - Date.parse(scheduledAt))) : null);
     await query(
-      `insert into release_prints (release_id, period, released_at, source, source_url, estimate, detail)
-       values ($1, $2, coalesce($3::timestamptz, now()), $4, $5, $6, $7::jsonb)
+      `insert into release_prints (release_id, period, released_at, captured_at, scheduled_at, lag_ms, source, source_url, estimate, detail)
+       values ($1, $2, coalesce($3::timestamptz, now()), $4::timestamptz, $5::timestamptz, $6, $7, $8, $9, $10::jsonb)
        on conflict (release_id, period) do update set
          released_at = coalesce(release_prints.released_at, excluded.released_at),
+         captured_at = coalesce(release_prints.captured_at, excluded.captured_at),
+         scheduled_at = coalesce(release_prints.scheduled_at, excluded.scheduled_at),
+         lag_ms = coalesce(release_prints.lag_ms, excluded.lag_ms),
          source = excluded.source,
          source_url = coalesce(excluded.source_url, release_prints.source_url),
          estimate = coalesce(excluded.estimate, release_prints.estimate),
@@ -306,12 +334,16 @@ export async function publishLatest(
         release,
         latest.period,
         latest.releasedAt ?? null,
+        capturedAt,
+        scheduledAt,
+        lagMs,
         source,
         latest.sourceUrl ?? null,
         latest.estimate ?? null,
         JSON.stringify(latest.detail ?? {}),
       ],
     );
+    const cachedConsensus = await loadConsensusForPeriod(query, release, latest.period);
     for (const [metric, actual] of Object.entries(latest.values)) {
       const unit = definition.metrics[metric]?.unit ?? "number";
       const prior = already ? null : (storedPrevious[metric] ?? previous?.values[metric] ?? null);
@@ -319,19 +351,40 @@ export async function publishLatest(
         !already && previous && storedPrevious[metric] != null && storedPrevious[metric] !== previous.values[metric]
           ? previous.values[metric]
           : null;
+      const consensus = cachedConsensus[metric] ?? null;
       await query(
         `insert into print_metrics (release_id, period, metric, actual, consensus, prior, revised_prior, unit)
-         values ($1, $2, $3, $4, null, $5, $6, $7)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          on conflict (release_id, period, metric) do update set
            actual = excluded.actual,
+           consensus = coalesce(print_metrics.consensus, excluded.consensus),
            prior = coalesce(print_metrics.prior, excluded.prior),
            revised_prior = coalesce(excluded.revised_prior, print_metrics.revised_prior)`,
-        [release, latest.period, metric, actual, prior, revisedPrior, unit],
+        [release, latest.period, metric, actual, consensus, prior, revisedPrior, unit],
       );
     }
     const print = await readPrint(query, release, latest.period);
     return { created: !already, revised, changed, print };
   });
+}
+
+async function loadConsensusForPeriod(
+  query: Db["query"],
+  release: string,
+  period: string,
+): Promise<Record<string, number>> {
+  const map: Record<string, number> = {};
+  const cached = await query<{ metric: string; value: number }>(
+    "select metric, value from consensus_cache where release_id = $1 and period = $2",
+    [release, period],
+  );
+  for (const row of cached) map[row.metric] = Number(row.value);
+  const overrides = await query<{ metric: string; value: number }>(
+    "select metric, value from consensus_overrides where release_id = $1 and period = $2",
+    [release, period],
+  );
+  for (const row of overrides) map[row.metric] = Number(row.value);
+  return map;
 }
 
 async function metricMap(query: Db["query"], release: string, period: string): Promise<Record<string, number>> {
@@ -347,8 +400,18 @@ async function metricMap(query: Db["query"], release: string, period: string): P
 export async function applyConsensus(
   db: Db,
   points: Array<{ release: string; period: string; metric: string; consensus: number }>,
+  source = "trading-economics",
 ): Promise<void> {
   for (const point of points) {
+    await db.query(
+      `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
+       values ($1, $2, $3, $4, $5, now())
+       on conflict (release_id, period, metric) do update set
+         value = excluded.value,
+         source = excluded.source,
+         updated_at = now()`,
+      [point.release, point.period, point.metric, point.consensus, source],
+    );
     const override = await db.query(
       "select 1 from consensus_overrides where release_id = $1 and period = $2 and metric = $3",
       [point.release, point.period, point.metric],
@@ -417,14 +480,17 @@ export async function latestPrints(db: Db): Promise<PrintRecord[]> {
 async function readPrint(query: Db["query"], release: string, period: string): Promise<PrintRecord | null> {
   const headers = await query<{
     released_at: Date | string | null;
+    captured_at: Date | string | null;
+    scheduled_at: Date | string | null;
+    lag_ms: number | null;
     source: string;
     source_url: string | null;
     estimate: string | null;
     detail: Record<string, unknown> | string;
-  }>("select released_at, source, source_url, estimate, detail from release_prints where release_id = $1 and period = $2", [
-    release,
-    period,
-  ]);
+  }>(
+    "select released_at, captured_at, scheduled_at, lag_ms, source, source_url, estimate, detail from release_prints where release_id = $1 and period = $2",
+    [release, period],
+  );
   const header = headers[0];
   if (!header) return null;
   const metrics = await query<{
@@ -440,40 +506,113 @@ async function readPrint(query: Db["query"], release: string, period: string): P
   ]);
   const definition = RELEASES[release];
   const detail = typeof header.detail === "string" ? (JSON.parse(header.detail) as Record<string, unknown>) : header.detail ?? {};
-  return {
+  const metricMap: Record<string, MetricValue> = Object.fromEntries(
+    metrics.map((metric) => {
+      const actual = num(metric.actual);
+      const consensus = num(metric.consensus);
+      const prior = num(metric.prior);
+      const revised_prior = num(metric.revised_prior);
+      const surprise = actual != null && consensus != null ? roundTo(actual - consensus, 4) : null;
+      const revision = revised_prior != null && prior != null ? roundTo(revised_prior - prior, 4) : null;
+      return [
+        metric.metric,
+        {
+          actual,
+          consensus,
+          prior,
+          revised_prior,
+          surprise,
+          revision,
+          unit: metric.unit,
+        },
+      ];
+    }),
+  );
+  const record: PrintRecord = {
     release,
     name: definition?.name ?? release,
     agency: definition?.agency ?? "",
     period,
+    headline: "",
     released_at: header.released_at ? new Date(header.released_at).toISOString() : null,
+    captured_at: header.captured_at ? new Date(header.captured_at).toISOString() : null,
+    scheduled_at: header.scheduled_at ? new Date(header.scheduled_at).toISOString() : null,
+    lag_ms: header.lag_ms == null ? null : Number(header.lag_ms),
     source: header.source,
     source_url: header.source_url,
     estimate: header.estimate,
     detail,
-    metrics: Object.fromEntries(
-      metrics.map((metric) => [
-        metric.metric,
-        {
-          actual: num(metric.actual),
-          consensus: num(metric.consensus),
-          prior: num(metric.prior),
-          revised_prior: num(metric.revised_prior),
-          unit: metric.unit,
-        },
-      ]),
-    ),
+    metrics: metricMap,
   };
+  record.headline = formatPrintHeadline(record);
+  return record;
+}
+
+export function formatPrintHeadline(print: Pick<PrintRecord, "name" | "period" | "metrics" | "estimate">): string {
+  const parts: string[] = [];
+  for (const [key, val] of Object.entries(print.metrics)) {
+    if (val.actual == null) continue;
+    const unit = val.unit === "pct" ? "%" : val.unit === "thousands" ? "k" : "";
+    let segment = `${key} ${val.actual}${unit}`;
+    if (val.consensus != null) {
+      const diff = val.surprise ?? roundTo(val.actual - val.consensus, 4);
+      const sign = diff > 0 ? "+" : "";
+      segment += ` (est ${val.consensus}${unit}, ${sign}${diff}${unit})`;
+    }
+    parts.push(segment);
+  }
+  const est = print.estimate ? ` [${print.estimate}]` : "";
+  return `${print.name}${est} ${print.period}: ${parts.join(", ") || "no metrics"}`;
+}
+
+export function formatFomcHeadline(fomc: Pick<FomcRecord, "meeting_date" | "target_low" | "target_high" | "change_bps" | "vote_for" | "vote_against" | "sep">): string {
+  const action =
+    fomc.change_bps == null
+      ? "decision"
+      : fomc.change_bps === 0
+        ? "holds"
+        : fomc.change_bps > 0
+          ? `hikes +${fomc.change_bps}bps`
+          : `cuts ${fomc.change_bps}bps`;
+  const range = fomc.target_low != null && fomc.target_high != null ? ` to ${fomc.target_low}-${fomc.target_high}%` : "";
+  const vote = fomc.vote_for != null && fomc.vote_against != null ? ` (${fomc.vote_for}-${fomc.vote_against})` : "";
+  const sep = fomc.sep ? " + SEP" : "";
+  return `FOMC ${fomc.meeting_date}: ${action}${range}${vote}${sep}`;
 }
 
 function num(value: number | null): number | null {
   return value == null ? null : Number(value);
 }
 
-export async function upsertFomc(db: Db, decision: FomcRecord): Promise<void> {
+export async function upsertFomc(db: Db, decision: FomcRecord): Promise<FomcRecord> {
+  let statementDiff = decision.statement_diff ?? null;
+  let sepDeltas = decision.sep_deltas ?? null;
+
+  if (decision.statement_text && !statementDiff) {
+    const priorRows = await db.query<{ meeting_date: string; statement_text: string | null }>(
+      "select meeting_date, statement_text from fomc_decisions where meeting_date < $1 and statement_text is not null order by meeting_date desc limit 1",
+      [decision.meeting_date],
+    );
+    if (priorRows[0]?.statement_text) {
+      statementDiff = diffFomcStatements(priorRows[0].meeting_date, priorRows[0].statement_text, decision.statement_text);
+    }
+  }
+
+  if (decision.sep && !sepDeltas) {
+    const priorSepRows = await db.query<{ meeting_date: string; sep: unknown }>(
+      "select meeting_date, sep from fomc_decisions where meeting_date < $1 and sep is not null order by meeting_date desc limit 1",
+      [decision.meeting_date],
+    );
+    if (priorSepRows[0]?.sep) {
+      const priorSep = typeof priorSepRows[0].sep === "string" ? (JSON.parse(priorSepRows[0].sep) as SepMedians) : (priorSepRows[0].sep as SepMedians);
+      sepDeltas = computeSepDeltas(priorSepRows[0].meeting_date, priorSep, decision.sep as SepMedians);
+    }
+  }
+
   await db.query(
     `insert into fomc_decisions
-      (meeting_date, target_low, target_high, change_bps, vote_for, vote_against, dissents, statement_url, sep, released_at, source_url)
-     values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb, $10, $11)
+      (meeting_date, target_low, target_high, change_bps, vote_for, vote_against, dissents, statement_url, statement_text, statement_diff, sep, sep_deltas, released_at, captured_at, lag_ms, source_url)
+     values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, $13, $14::timestamptz, $15, $16)
      on conflict (meeting_date) do update set
        target_low = excluded.target_low,
        target_high = excluded.target_high,
@@ -482,8 +621,13 @@ export async function upsertFomc(db: Db, decision: FomcRecord): Promise<void> {
        vote_against = excluded.vote_against,
        dissents = excluded.dissents,
        statement_url = coalesce(excluded.statement_url, fomc_decisions.statement_url),
+       statement_text = coalesce(excluded.statement_text, fomc_decisions.statement_text),
+       statement_diff = coalesce(excluded.statement_diff, fomc_decisions.statement_diff),
        sep = coalesce(excluded.sep, fomc_decisions.sep),
+       sep_deltas = coalesce(excluded.sep_deltas, fomc_decisions.sep_deltas),
        released_at = coalesce(fomc_decisions.released_at, excluded.released_at),
+       captured_at = coalesce(fomc_decisions.captured_at, excluded.captured_at),
+       lag_ms = coalesce(fomc_decisions.lag_ms, excluded.lag_ms),
        source_url = coalesce(excluded.source_url, fomc_decisions.source_url)`,
     [
       decision.meeting_date,
@@ -494,11 +638,17 @@ export async function upsertFomc(db: Db, decision: FomcRecord): Promise<void> {
       decision.vote_against,
       JSON.stringify(decision.dissents ?? []),
       decision.statement_url,
+      decision.statement_text ?? null,
+      statementDiff == null ? null : JSON.stringify(statementDiff),
       decision.sep == null ? null : JSON.stringify(decision.sep),
+      sepDeltas == null ? null : JSON.stringify(sepDeltas),
       decision.released_at,
+      decision.captured_at ?? null,
+      decision.lag_ms ?? null,
       decision.source_url,
     ],
   );
+  return (await getFomc(db, decision.meeting_date)) ?? normalizeFomc(decision);
 }
 
 export async function getFomc(db: Db, date: string): Promise<FomcRecord | null> {
@@ -516,19 +666,101 @@ export async function latestFomc(db: Db): Promise<FomcRecord | null> {
   return rows[0] ? normalizeFomc(rows[0]) : null;
 }
 
-function normalizeFomc(row: FomcRecord & { dissents: string[] | string; released_at?: string | Date | null }): FomcRecord {
+function normalizeFomc(
+  row: FomcRecord & {
+    dissents: string[] | string;
+    released_at?: string | Date | null;
+    captured_at?: string | Date | null;
+    statement_diff?: FomcStatementDiff | string | null;
+    sep_deltas?: SepDeltas | string | null;
+  },
+): FomcRecord {
   const dissents = typeof row.dissents === "string" ? (JSON.parse(row.dissents) as string[]) : row.dissents ?? [];
-  return {
-    ...row,
+  const sep = typeof row.sep === "string" ? JSON.parse(row.sep) : row.sep;
+  const statement_diff =
+    typeof row.statement_diff === "string" ? (JSON.parse(row.statement_diff) as FomcStatementDiff) : (row.statement_diff ?? null);
+  const sep_deltas =
+    typeof row.sep_deltas === "string" ? (JSON.parse(row.sep_deltas) as SepDeltas) : (row.sep_deltas ?? null);
+  const normalized: FomcRecord = {
+    meeting_date: row.meeting_date,
+    headline: "",
     target_low: num(row.target_low),
     target_high: num(row.target_high),
     change_bps: row.change_bps == null ? null : Number(row.change_bps),
     vote_for: row.vote_for == null ? null : Number(row.vote_for),
     vote_against: row.vote_against == null ? null : Number(row.vote_against),
     dissents,
+    statement_url: row.statement_url,
+    statement_text: row.statement_text ?? null,
+    statement_diff,
+    sep,
+    sep_deltas,
     released_at: row.released_at ? new Date(row.released_at).toISOString() : null,
-    sep: typeof row.sep === "string" ? JSON.parse(row.sep) : row.sep,
+    captured_at: row.captured_at ? new Date(row.captured_at).toISOString() : null,
+    lag_ms: row.lag_ms == null ? null : Number(row.lag_ms),
+    source_url: row.source_url,
   };
+  normalized.headline = formatFomcHeadline(normalized);
+  return normalized;
+}
+
+export interface LatencyEntry {
+  release: string;
+  period: string;
+  source: string;
+  captured_at: string;
+  scheduled_at: string | null;
+  lag_ms: number | null;
+}
+
+export async function recentLatencyStats(db: Db, limit = 15): Promise<LatencyEntry[]> {
+  const prints = await db.query<{
+    release_id: string;
+    period: string;
+    source: string;
+    captured_at: string | Date;
+    scheduled_at: string | Date | null;
+    lag_ms: number | null;
+  }>(
+    `select release_id, period, source, captured_at, scheduled_at, lag_ms
+     from release_prints
+     where captured_at is not null
+     order by captured_at desc
+     limit $1`,
+    [limit],
+  );
+  const fomcs = await db.query<{
+    meeting_date: string;
+    captured_at: string | Date;
+    released_at: string | Date | null;
+    lag_ms: number | null;
+  }>(
+    `select meeting_date, captured_at, released_at, lag_ms
+     from fomc_decisions
+     where captured_at is not null
+     order by captured_at desc
+     limit $1`,
+    [limit],
+  );
+  const combined: LatencyEntry[] = [
+    ...prints.map((row) => ({
+      release: row.release_id,
+      period: row.period,
+      source: row.source,
+      captured_at: new Date(row.captured_at).toISOString(),
+      scheduled_at: row.scheduled_at ? new Date(row.scheduled_at).toISOString() : null,
+      lag_ms: row.lag_ms == null ? null : Number(row.lag_ms),
+    })),
+    ...fomcs.map((row) => ({
+      release: "fomc",
+      period: row.meeting_date,
+      source: "fed-direct",
+      captured_at: new Date(row.captured_at).toISOString(),
+      scheduled_at: row.released_at ? new Date(row.released_at).toISOString() : null,
+      lag_ms: row.lag_ms == null ? null : Number(row.lag_ms),
+    })),
+  ];
+  return combined.sort((a, b) => b.captured_at.localeCompare(a.captured_at)).slice(0, limit);
 }
 
 export async function addWebhook(db: Db, id: string, url: string): Promise<void> {
