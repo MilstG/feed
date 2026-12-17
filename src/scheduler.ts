@@ -8,11 +8,13 @@ import {
   clearReconcileTimers,
   ingestErrors,
   ingestRelease,
+  pollFedSpeeches,
   pollFomcMeeting,
+  pollFomcMinutesMeeting,
   prefetchConsensus,
   refreshCalendars,
 } from "./ingest.js";
-import { getFomc, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
+import { getFomc, getFomcMinutes, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
 
 const PRE_WINDOW_MS = 2_000;
 const BURST_DURATION_MS = 60_000;
@@ -115,14 +117,29 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     let earliestNextTick = 30_000;
     state.activeSnipers.clear();
 
+    // Poll Fed speeches RSS every 5 minutes (lightweight XML feed)
+    const speechKey = "fed:speeches";
+    const speechAllowedAt = nextPollAt.get(speechKey) ?? 0;
+    if (!inFlight.has(speechKey) && nowMs >= speechAllowedAt) {
+      inFlight.add(speechKey);
+      nextPollAt.set(speechKey, nowMs + 5 * 60_000);
+      void pollFedSpeeches(db, true)
+        .catch((error: unknown) => {
+          ingestErrors.set("speeches", error instanceof Error ? error.message : String(error));
+        })
+        .finally(() => {
+          inFlight.delete(speechKey);
+        });
+    }
+
     for (const entry of todayEntries) {
       const scheduled = atNewYork(entry.date, entry.time);
       const scheduledMs = scheduled.toUTC().toMillis();
       const msSinceRelease = nowMs - scheduledMs;
       const key = `${entry.release}:${entry.period}`;
 
-      // Pre-fetch consensus at T-60m and T-5m (outside the release hot path)
-      if (provider.enabled() && msSinceRelease < 0) {
+      // Pre-fetch consensus (free nowcasts + Trading Economics if configured) at T-60m and T-5m
+      if (msSinceRelease < 0) {
         const minutesBefore = -msSinceRelease / 60_000;
         const slot =
           minutesBefore <= 5 ? `${day}:${entry.time}:5m` : minutesBefore <= 60 ? `${day}:${entry.time}:60m` : null;
@@ -201,6 +218,10 @@ async function isEntryCaptured(db: Db, entry: StoredCalendarEntry): Promise<bool
     const isSep = entry.estimate === "sep";
     return !isSep || existing.sep != null;
   }
+  if (entry.release === "fomc_minutes") {
+    const existing = await getFomcMinutes(db, entry.period);
+    return Boolean(existing);
+  }
   const existing = await getPrint(db, entry.release, entry.period);
   return Boolean(existing && existing.source !== "seed");
 }
@@ -215,6 +236,11 @@ async function runEntryPoll(
   if (entry.release === "fomc") {
     await pollFomcMeeting(db, entry.date, entry.estimate === "sep");
     ingestErrors.delete("fomc");
+    return;
+  }
+  if (entry.release === "fomc_minutes") {
+    await pollFomcMinutesMeeting(db, entry.period);
+    ingestErrors.delete("fomc_minutes");
     return;
   }
   await ingestRelease(db, entry.release, config, provider, "poll", {
