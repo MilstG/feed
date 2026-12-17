@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import type { Db } from "./db.js";
+import { join } from "node:path";
+import { appRoot, type Db } from "./db.js";
 import {
   RELEASES,
   calendarId,
@@ -80,7 +81,7 @@ export async function seedIfEmpty(db: Db): Promise<void> {
     await ensureRuleCalendar(db);
     return;
   }
-  const seed = JSON.parse(await readFile("data/seed.json", "utf8")) as SeedFile;
+  const seed = JSON.parse(await readFile(join(appRoot(), "data", "seed.json"), "utf8")) as SeedFile;
   const byRelease = new Map<string, Array<{ series: string; period: string; value: number }>>();
   for (const observation of seed.bls_observations) {
     const release = blsReleaseForSeries(observation.series);

@@ -49,11 +49,19 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     }
   };
 
-  void backfillAll(db, config, provider).finally(() => {
-    void tick();
-  });
+  void backfillAll(db, config, provider)
+    .catch((error: unknown) => {
+      ingestErrors.set("backfill", error instanceof Error ? error.message : String(error));
+    })
+    .finally(() => {
+      void tick().catch((error: unknown) => {
+        ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+      });
+    });
   const timer = setInterval(() => {
-    void tick();
+    void tick().catch((error: unknown) => {
+      ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+    });
   }, config.pollIntervalMs);
   timer.unref?.();
   return () => clearInterval(timer);
