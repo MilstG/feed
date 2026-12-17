@@ -1052,3 +1052,164 @@ function normalizeWebhookDelivery(
   };
 }
 
+// --- Health & Operational Telemetry ---
+
+export interface HealthReleaseRow {
+  release: string;
+  latest_period: string | null;
+  source: string | null;
+  captured_at: string | null;
+  lag_ms: number | null;
+}
+
+export interface HealthStoreMetrics {
+  ping_ms: number;
+  counts: {
+    prints: number;
+    calendar_entries: number;
+    fomc_decisions: number;
+    fomc_minutes: number;
+    fed_speeches: number;
+    webhooks: number;
+  };
+  webhooks: {
+    subscriptions: number;
+    delivered_24h: number;
+    failed_24h: number;
+    pending: number;
+  };
+  releases: HealthReleaseRow[];
+}
+
+export async function getHealthMetrics(db: Db): Promise<HealthStoreMetrics> {
+  const pingStart = performance.now();
+  await db.query("select 1 as ok");
+  const ping_ms = Math.max(0, Math.round((performance.now() - pingStart) * 10) / 10);
+
+  const [countRows, webhookRows, latestPrintRows, latestFomcRows, latestMinutesRows] = await Promise.all([
+    db.query<{
+      prints: string;
+      calendar_entries: string;
+      fomc_decisions: string;
+      fomc_minutes: string;
+      fed_speeches: string;
+      webhooks: string;
+    }>(`select
+        (select count(*) from release_prints)::text as prints,
+        (select count(*) from calendar_entries)::text as calendar_entries,
+        (select count(*) from fomc_decisions)::text as fomc_decisions,
+        (select count(*) from fomc_minutes)::text as fomc_minutes,
+        (select count(*) from fed_speeches)::text as fed_speeches,
+        (select count(*) from webhook_subscriptions)::text as webhooks`),
+    db.query<{ status: string; count: string }>(
+      `select status, count(*)::text as count
+       from webhook_deliveries
+       where status = 'pending' or created_at >= now() - interval '24 hours'
+       group by status`,
+    ),
+    db.query<{
+      release_id: string;
+      period: string;
+      source: string;
+      captured_at: string | Date | null;
+      lag_ms: number | null;
+    }>(
+      `select distinct on (release_id) release_id, period, source, captured_at, lag_ms
+       from release_prints
+       order by release_id, period desc`,
+    ),
+    db.query<{
+      meeting_date: string;
+      captured_at: string | Date | null;
+      lag_ms: number | null;
+    }>(
+      `select meeting_date, captured_at, lag_ms
+       from fomc_decisions
+       order by meeting_date desc
+       limit 1`,
+    ),
+    db.query<{
+      meeting_date: string;
+      captured_at: string | Date | null;
+    }>(
+      `select meeting_date, captured_at
+       from fomc_minutes
+       order by meeting_date desc
+       limit 1`,
+    ),
+  ]);
+
+  const c = countRows[0];
+  const counts = {
+    prints: Number(c?.prints ?? 0),
+    calendar_entries: Number(c?.calendar_entries ?? 0),
+    fomc_decisions: Number(c?.fomc_decisions ?? 0),
+    fomc_minutes: Number(c?.fomc_minutes ?? 0),
+    fed_speeches: Number(c?.fed_speeches ?? 0),
+    webhooks: Number(c?.webhooks ?? 0),
+  };
+
+  let delivered_24h = 0;
+  let failed_24h = 0;
+  let pending = 0;
+  for (const row of webhookRows) {
+    const n = Number(row.count ?? 0);
+    if (row.status === "delivered") delivered_24h = n;
+    else if (row.status === "failed") failed_24h = n;
+    else if (row.status === "pending") pending = n;
+  }
+
+  const byRelease = new Map<string, HealthReleaseRow>();
+  for (const row of latestPrintRows) {
+    byRelease.set(row.release_id, {
+      release: row.release_id,
+      latest_period: row.period,
+      source: row.source,
+      captured_at: row.captured_at ? new Date(row.captured_at).toISOString() : null,
+      lag_ms: row.lag_ms == null ? null : Number(row.lag_ms),
+    });
+  }
+  if (latestFomcRows[0]) {
+    byRelease.set("fomc", {
+      release: "fomc",
+      latest_period: latestFomcRows[0].meeting_date,
+      source: "fed-direct",
+      captured_at: latestFomcRows[0].captured_at ? new Date(latestFomcRows[0].captured_at).toISOString() : null,
+      lag_ms: latestFomcRows[0].lag_ms == null ? null : Number(latestFomcRows[0].lag_ms),
+    });
+  }
+  if (latestMinutesRows[0]) {
+    byRelease.set("fomc_minutes", {
+      release: "fomc_minutes",
+      latest_period: latestMinutesRows[0].meeting_date,
+      source: "fed-direct",
+      captured_at: latestMinutesRows[0].captured_at ? new Date(latestMinutesRows[0].captured_at).toISOString() : null,
+      lag_ms: null,
+    });
+  }
+
+  const releases: HealthReleaseRow[] = Object.keys(RELEASES).map(
+    (id) =>
+      byRelease.get(id) ?? {
+        release: id,
+        latest_period: null,
+        source: null,
+        captured_at: null,
+        lag_ms: null,
+      },
+  );
+
+  return {
+    ping_ms,
+    counts,
+    webhooks: {
+      subscriptions: counts.webhooks,
+      delivered_24h,
+      failed_24h,
+      pending,
+    },
+    releases,
+  };
+}
+
+

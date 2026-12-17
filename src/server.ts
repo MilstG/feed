@@ -9,9 +9,11 @@ import { DASHBOARD_HTML } from "./dashboard.js";
 import { isIsoDate, isPeriod, isPrintRelease, nyNow, weekBounds, PRINT_RELEASES, RELEASES } from "./domain.js";
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
+import { HEALTH_DASHBOARD_HTML } from "./health-ui.js";
 import {
   ingestErrors,
   ingestRelease,
+  listIngestErrorDetails,
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
@@ -23,6 +25,7 @@ import {
   deleteWebhook,
   getFomc,
   getFomcMinutes,
+  getHealthMetrics,
   getPrint,
   getWebhookDelivery,
   latestFomc,
@@ -40,13 +43,22 @@ import {
 } from "./store.js";
 
 const hits = new Map<string, number[]>();
+const serverStartedAt = new Date().toISOString();
+
+export interface HealthIssue {
+  severity: "critical" | "warning" | "info";
+  area: string;
+  message: string;
+  action?: string;
+}
 
 export function buildServer(db: Db): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 16_384 });
+  let sseClients = 0;
 
   app.addHook("onRequest", async (request, reply) => {
     const path = request.url.split("?")[0] ?? "";
-    if (path === "/health" || path === "/dashboard") return;
+    if (path === "/health" || path === "/health/ui" || path === "/status" || path === "/dashboard") return;
     const config = getConfig();
     if (!config.apiKey) {
       return reply.code(503).send({
@@ -64,33 +76,211 @@ export function buildServer(db: Db): FastifyInstance {
     return reply.type("text/html; charset=utf-8").send(DASHBOARD_HTML);
   });
 
+  app.get("/status", async (_request, reply) => {
+    return reply.type("text/html; charset=utf-8").send(HEALTH_DASHBOARD_HTML);
+  });
+
+  app.get("/health/ui", async (_request, reply) => {
+    return reply.redirect("/status");
+  });
+
   app.get("/health", async () => {
     const config = getConfig();
+    const checkedAt = new Date().toISOString();
+    const sources = {
+      bls: config.blsApiKey ? ("configured" as const) : ("degraded" as const),
+      bea: flag(config.beaApiKey),
+      census: flag(config.censusApiKey),
+      dol: "live" as const,
+      fred: flag(config.fredApiKey),
+      fed: "live" as const,
+      fed_speeches: "live" as const,
+      ism: "live" as const,
+      nowcast: "live" as const,
+      trading_economics: config.tradingEconomicsApiKey ? ("configured" as const) : ("off" as const),
+    };
+
+    const sched = schedulerStatus();
+    const errorDetails = listIngestErrorDetails();
     const latency = await recentLatencyStats(db, 10).catch(() => []);
+
+    let dbHealth: {
+      ok: boolean;
+      engine: "postgres" | "pglite";
+      ping_ms: number | null;
+      error?: string;
+      counts?: {
+        prints: number;
+        calendar_entries: number;
+        fomc_decisions: number;
+        fomc_minutes: number;
+        fed_speeches: number;
+        webhooks: number;
+      };
+    };
+    let webhooksSummary = {
+      configured: Boolean(config.webhookSecret),
+      subscriptions: 0,
+      delivered_24h: 0,
+      failed_24h: 0,
+      pending: 0,
+    };
+    let releaseRows: Array<{
+      release: string;
+      name: string;
+      agency: string;
+      latest_period: string | null;
+      source: string | null;
+      captured_at: string | null;
+      lag_ms: number | null;
+      error: string | null;
+      is_sniper_active: boolean;
+    }> = [];
+
+    const activeSniperReleases = new Set(sched.active_snipers.map((key) => key.split(":")[0]));
+
+    try {
+      const metrics = await getHealthMetrics(db);
+      dbHealth = {
+        ok: true,
+        engine: config.databaseUrl ? "postgres" : "pglite",
+        ping_ms: metrics.ping_ms,
+        counts: metrics.counts,
+      };
+      webhooksSummary = {
+        configured: Boolean(config.webhookSecret),
+        ...metrics.webhooks,
+      };
+      releaseRows = metrics.releases.map((row) => ({
+        ...row,
+        name: RELEASES[row.release]?.name ?? row.release,
+        agency: RELEASES[row.release]?.agency ?? "",
+        error: ingestErrors.get(row.release) ?? null,
+        is_sniper_active: activeSniperReleases.has(row.release),
+      }));
+    } catch (error) {
+      dbHealth = {
+        ok: false,
+        engine: config.databaseUrl ? "postgres" : "pglite",
+        ping_ms: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+      releaseRows = Object.entries(RELEASES).map(([id, def]) => ({
+        release: id,
+        name: def.name,
+        agency: def.agency,
+        latest_period: null,
+        source: null,
+        captured_at: null,
+        lag_ms: null,
+        error: ingestErrors.get(id) ?? null,
+        is_sniper_active: activeSniperReleases.has(id),
+      }));
+    }
+
+    const issues: HealthIssue[] = [];
+    if (!dbHealth.ok) {
+      issues.push({
+        severity: "critical",
+        area: "database",
+        message: `Database ping failed: ${dbHealth.error ?? "unknown error"}`,
+        action: "Verify DATABASE_URL and Postgres service availability.",
+      });
+    }
+    if (config.apiKey === "") {
+      issues.push({
+        severity: "warning",
+        area: "auth",
+        message: "MACRO_API_KEY is not set; all data endpoints return 503.",
+        action: "Set MACRO_API_KEY in environment variables to unlock the API.",
+      });
+    }
+    for (const err of errorDetails) {
+      issues.push({
+        severity: "warning",
+        area: err.key,
+        message: err.message,
+        action: `Check upstream connectivity or trigger a manual poll for ${err.key}.`,
+      });
+    }
+    if (webhooksSummary.failed_24h > 0) {
+      issues.push({
+        severity: "warning",
+        area: "webhooks",
+        message: `${webhooksSummary.failed_24h} failed webhook deliver${webhooksSummary.failed_24h === 1 ? "y" : "ies"} in the last 24h.`,
+        action: "Inspect the Webhook Delivery Log below and replay failed deliveries.",
+      });
+    }
+    if (sched.running && sched.last_tick_at) {
+      const tickAgeMs = Date.now() - Date.parse(sched.last_tick_at);
+      if (Number.isFinite(tickAgeMs) && tickAgeMs > 120_000) {
+        issues.push({
+          severity: "warning",
+          area: "scheduler",
+          message: `Scheduler last ticked ${Math.round(tickAgeMs / 1000)}s ago.`,
+          action: "Check server logs for stalled jobs or unhandled errors.",
+        });
+      }
+    }
+    const missingKeys = [
+      !config.blsApiKey ? "BLS_API_KEY" : null,
+      !config.beaApiKey ? "BEA_API_KEY" : null,
+      !config.censusApiKey ? "CENSUS_API_KEY" : null,
+      !config.fredApiKey ? "FRED_API_KEY" : null,
+    ].filter(Boolean) as string[];
+    if (missingKeys.length > 0) {
+      issues.push({
+        severity: "info",
+        area: "sources",
+        message: `Optional/agency API keys not configured: ${missingKeys.join(", ")}.`,
+        action: "Add missing keys to enable primary agency feeds and higher rate limits.",
+      });
+    }
+
+    const hasCritical = issues.some((i) => i.severity === "critical");
+    const hasWarning = issues.some((i) => i.severity === "warning");
+    const status: "healthy" | "degraded" | "unhealthy" = hasCritical ? "unhealthy" : hasWarning ? "degraded" : "healthy";
+
+    const mem = process.memoryUsage();
     return {
-      ok: true,
+      ok: dbHealth.ok,
+      status,
+      checked_at: checkedAt,
+      started_at: serverStartedAt,
+      uptime_seconds: Math.floor(process.uptime()),
       locked: config.apiKey === "",
-      sources: {
-        bls: config.blsApiKey ? "configured" : "degraded",
-        bea: flag(config.beaApiKey),
-        census: flag(config.censusApiKey),
-        dol: "live",
-        fred: flag(config.fredApiKey),
-        fed: "live",
-        fed_speeches: "live",
-        ism: "live",
-        nowcast: "live",
-        trading_economics: config.tradingEconomicsApiKey ? "configured" : "off",
+      issues,
+      database: dbHealth,
+      runtime: {
+        node_version: process.version,
+        sse_clients: sseClients,
+        memory_mb: {
+          rss: Math.round(mem.rss / 1_048_576),
+          heap_used: Math.round(mem.heapUsed / 1_048_576),
+          heap_total: Math.round(mem.heapTotal / 1_048_576),
+        },
       },
-      scheduler: schedulerStatus(),
+      sources,
+      scheduler: {
+        ...sched,
+        poll_config: {
+          burst_interval_ms: config.burstIntervalMs,
+          poll_window_minutes: config.pollWindowMinutes,
+        },
+      },
+      releases: releaseRows,
+      webhooks: webhooksSummary,
       latency,
       ingest_errors: Object.fromEntries(ingestErrors),
+      ingest_error_details: errorDetails,
     };
   });
 
   app.get("/", async () => ({
     name: "US macro feed",
     endpoints: [
+      "GET /status",
+      "GET /health",
       "GET /dashboard",
       "GET /calendar?from=&to=",
       "GET /prints/latest",
@@ -189,6 +379,7 @@ export function buildServer(db: Db): FastifyInstance {
       "cache-control": "no-cache",
       connection: "keep-alive",
     });
+    sseClients += 1;
     reply.raw.write(": open\n\n");
     const send = (event: FeedEvent) => {
       reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
@@ -196,6 +387,7 @@ export function buildServer(db: Db): FastifyInstance {
     feedEvents.on("event", send);
     const heartbeat = setInterval(() => reply.raw.write(": heartbeat\n\n"), 15_000);
     request.raw.on("close", () => {
+      sseClients = Math.max(0, sseClients - 1);
       clearInterval(heartbeat);
       feedEvents.off("event", send);
     });

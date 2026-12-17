@@ -34,8 +34,45 @@ import {
   type PublishResult,
 } from "./store.js";
 
+export interface IngestErrorDetail {
+  key: string;
+  message: string;
+  at: string;
+  count: number;
+}
+
 export const ingestErrors = new Map<string, string>();
+const ingestErrorMeta = new Map<string, { at: string; count: number }>();
 const reconcileTimers = new Set<ReturnType<typeof setTimeout>>();
+
+export function recordIngestError(key: string, error: unknown): void {
+  const msg = message(error);
+  ingestErrors.set(key, msg);
+  const prev = ingestErrorMeta.get(key);
+  ingestErrorMeta.set(key, {
+    at: new Date().toISOString(),
+    count: (prev?.count ?? 0) + 1,
+  });
+}
+
+export function clearIngestError(key: string): void {
+  ingestErrors.delete(key);
+  ingestErrorMeta.delete(key);
+}
+
+export function listIngestErrorDetails(): IngestErrorDetail[] {
+  const details: IngestErrorDetail[] = [];
+  for (const [key, msg] of ingestErrors.entries()) {
+    const meta = ingestErrorMeta.get(key);
+    details.push({
+      key,
+      message: msg,
+      at: meta?.at ?? new Date().toISOString(),
+      count: meta?.count ?? 1,
+    });
+  }
+  return details.sort((a, b) => b.at.localeCompare(a.at));
+}
 
 export function clearReconcileTimers(): void {
   for (const timer of reconcileTimers) clearTimeout(timer);
@@ -58,9 +95,9 @@ export async function refreshCalendars(db: Db): Promise<number> {
       if (!changed) continue;
       emitFomcEvent(saved, !existing, "fed-calendar");
     }
-    ingestErrors.delete("fomc");
+    clearIngestError("fomc");
   } catch (error) {
-    ingestErrors.set("fomc", message(error));
+    recordIngestError("fomc", error);
   }
   return entries.length;
 }
@@ -76,9 +113,9 @@ export async function prefetchConsensus(db: Db, provider: ConsensusProvider): Pr
       await applyConsensus(db, nowcasts, "nowcast");
       total += nowcasts.length;
     }
-    ingestErrors.delete("nowcast");
+    clearIngestError("nowcast");
   } catch (error) {
-    ingestErrors.set("nowcast", message(error));
+    recordIngestError("nowcast", error);
   }
 
   // 2. Trading Economics consensus (when API key is configured)
@@ -90,9 +127,9 @@ export async function prefetchConsensus(db: Db, provider: ConsensusProvider): Pr
       const points = await provider.fetch(from, to);
       await applyConsensus(db, points, provider.name);
       total += points.length;
-      ingestErrors.delete("consensus");
+      clearIngestError("consensus");
     } catch (error) {
-      ingestErrors.set("consensus", message(error));
+      recordIngestError("consensus", error);
     }
   }
 
@@ -102,7 +139,7 @@ export async function prefetchConsensus(db: Db, provider: ConsensusProvider): Pr
 export async function backfillAll(db: Db, config: AppConfig, provider: ConsensusProvider): Promise<void> {
   await prefetchConsensus(db, provider);
   await pollFedSpeeches(db, false).catch((error: unknown) => {
-    ingestErrors.set("speeches", message(error));
+    recordIngestError("speeches", error);
   });
   for (const release of [
     "cpi",
@@ -119,9 +156,9 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
   ]) {
     try {
       await ingestRelease(db, release, config, provider, "backfill");
-      ingestErrors.delete(release);
+      clearIngestError(release);
     } catch (error) {
-      ingestErrors.set(release, message(error));
+      recordIngestError(release, error);
     }
   }
 }
@@ -294,7 +331,7 @@ export async function pollFedSpeeches(
       }
     }
   }
-  ingestErrors.delete("speeches");
+  clearIngestError("speeches");
   return { total: speeches.length, created };
 }
 
