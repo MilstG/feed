@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { appRoot, type Db } from "./db.js";
@@ -18,7 +19,9 @@ import {
   type FomcMinutesRecord,
 } from "./fed-extra.js";
 import { computeSepDeltas, diffFomcStatements, type FomcStatementDiff, type SepDeltas } from "./fomc-diff.js";
+import type { FeedEvent } from "./events.js";
 import { deriveBlsRelease, type Actuals, type CalendarEntry, type SepMedians } from "./parsers.js";
+import { formatAuctionHeadline, type MarketRateRecord, type TreasuryAuctionRecord } from "./treasury.js";
 
 export interface MetricValue {
   actual: number | null;
@@ -793,15 +796,57 @@ export async function recentLatencyStats(db: Db, limit = 15): Promise<LatencyEnt
   return combined.sort((a, b) => b.captured_at.localeCompare(a.captured_at)).slice(0, limit);
 }
 
-export async function addWebhook(db: Db, id: string, url: string): Promise<void> {
-  await db.query("insert into webhook_subscriptions (id, url) values ($1, $2)", [id, url]);
+export interface WebhookSubscriptionRecord {
+  id: string;
+  url: string;
+  format: "json" | "discord" | "slack" | "telegram";
+  filters: {
+    releases?: string[];
+    event_types?: string[];
+    min_surprise_abs?: number;
+    speakers?: string[];
+  };
+  metadata: Record<string, unknown>;
+  created_at: string;
 }
 
-export async function listWebhooks(db: Db): Promise<Array<{ id: string; url: string; created_at: string }>> {
-  const rows = await db.query<{ id: string; url: string; created_at: string | Date }>(
-    "select id, url, created_at from webhook_subscriptions order by created_at",
+export async function addWebhook(
+  db: Db,
+  id: string,
+  url: string,
+  options?: {
+    format?: "json" | "discord" | "slack" | "telegram";
+    filters?: WebhookSubscriptionRecord["filters"];
+    metadata?: Record<string, unknown>;
+  },
+): Promise<void> {
+  const format = options?.format ?? "json";
+  const filters = options?.filters ?? {};
+  const metadata = options?.metadata ?? {};
+  await db.query(
+    `insert into webhook_subscriptions (id, url, format, filters, metadata)
+     values ($1, $2, $3, $4::jsonb, $5::jsonb)`,
+    [id, url, format, JSON.stringify(filters), JSON.stringify(metadata)],
   );
-  return rows.map((row) => ({ ...row, created_at: new Date(row.created_at).toISOString() }));
+}
+
+export async function listWebhooks(db: Db): Promise<WebhookSubscriptionRecord[]> {
+  const rows = await db.query<{
+    id: string;
+    url: string;
+    format: "json" | "discord" | "slack" | "telegram";
+    filters: WebhookSubscriptionRecord["filters"] | string;
+    metadata: Record<string, unknown> | string;
+    created_at: string | Date;
+  }>("select id, url, format, filters, metadata, created_at from webhook_subscriptions order by created_at");
+  return rows.map((row) => ({
+    id: row.id,
+    url: row.url,
+    format: row.format ?? "json",
+    filters: typeof row.filters === "string" ? (JSON.parse(row.filters) as WebhookSubscriptionRecord["filters"]) : (row.filters ?? {}),
+    metadata: typeof row.metadata === "string" ? (JSON.parse(row.metadata) as Record<string, unknown>) : (row.metadata ?? {}),
+    created_at: new Date(row.created_at).toISOString(),
+  }));
 }
 
 export async function deleteWebhook(db: Db, id: string): Promise<boolean> {
@@ -948,6 +993,7 @@ export interface WebhookDeliveryRecord {
   id: string;
   webhook_id: string;
   url: string;
+  format: "json" | "discord" | "slack" | "telegram";
   event_type: string;
   event_key: string;
   payload: unknown;
@@ -955,6 +1001,7 @@ export interface WebhookDeliveryRecord {
   attempts: number;
   http_status: number | null;
   last_error: string | null;
+  next_retry_at: string | null;
   created_at: string;
   delivered_at: string | null;
 }
@@ -965,15 +1012,16 @@ export async function createWebhookDelivery(
     id: string;
     webhook_id: string;
     url: string;
+    format?: "json" | "discord" | "slack" | "telegram";
     event_type: string;
     event_key: string;
     payload: unknown;
   },
 ): Promise<void> {
   await db.query(
-    `insert into webhook_deliveries (id, webhook_id, url, event_type, event_key, payload, status, attempts)
-     values ($1, $2, $3, $4, $5, $6::jsonb, 'pending', 0)`,
-    [entry.id, entry.webhook_id, entry.url, entry.event_type, entry.event_key, JSON.stringify(entry.payload)],
+    `insert into webhook_deliveries (id, webhook_id, url, format, event_type, event_key, payload, status, attempts)
+     values ($1, $2, $3, $4, $5, $6, $7::jsonb, 'pending', 0)`,
+    [entry.id, entry.webhook_id, entry.url, entry.format ?? "json", entry.event_type, entry.event_key, JSON.stringify(entry.payload)],
   );
 }
 
@@ -986,6 +1034,7 @@ export async function updateWebhookDelivery(
     http_status?: number | null;
     last_error?: string | null;
     delivered_at?: string | null;
+    next_retry_at?: string | null;
   },
 ): Promise<void> {
   await db.query(
@@ -994,7 +1043,8 @@ export async function updateWebhookDelivery(
          attempts = $3,
          http_status = $4,
          last_error = $5,
-         delivered_at = $6::timestamptz
+         delivered_at = $6::timestamptz,
+         next_retry_at = $7::timestamptz
      where id = $1`,
     [
       id,
@@ -1003,15 +1053,15 @@ export async function updateWebhookDelivery(
       update.http_status ?? null,
       update.last_error ?? null,
       update.delivered_at ?? null,
+      update.next_retry_at ?? null,
     ],
   );
 }
 
 export async function getWebhookDelivery(db: Db, id: string): Promise<WebhookDeliveryRecord | null> {
-  const rows = await db.query<WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null }>(
-    "select * from webhook_deliveries where id = $1",
-    [id],
-  );
+  const rows = await db.query<
+    WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null; next_retry_at: string | Date | null }
+  >("select * from webhook_deliveries where id = $1", [id]);
   return rows[0] ? normalizeWebhookDelivery(rows[0]) : null;
 }
 
@@ -1022,24 +1072,36 @@ export async function listWebhookDeliveries(
   const limit = Math.min(100, Math.max(1, options?.limit ?? 50));
   const status = options?.status;
   const rows = status
-    ? await db.query<WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null }>(
-        "select * from webhook_deliveries where status = $1 order by created_at desc limit $2",
-        [status, limit],
-      )
-    : await db.query<WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null }>(
-        "select * from webhook_deliveries order by created_at desc limit $1",
-        [limit],
-      );
+    ? await db.query<
+        WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null; next_retry_at: string | Date | null }
+      >("select * from webhook_deliveries where status = $1 order by created_at desc limit $2", [status, limit])
+    : await db.query<
+        WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null; next_retry_at: string | Date | null }
+      >("select * from webhook_deliveries order by created_at desc limit $1", [limit]);
+  return rows.map(normalizeWebhookDelivery);
+}
+
+export async function listDueWebhookDeliveries(db: Db, limit = 25): Promise<WebhookDeliveryRecord[]> {
+  const rows = await db.query<
+    WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null; next_retry_at: string | Date | null }
+  >(
+    `select * from webhook_deliveries
+     where status = 'pending' and next_retry_at is not null and next_retry_at <= now()
+     order by next_retry_at asc
+     limit $1`,
+    [limit],
+  );
   return rows.map(normalizeWebhookDelivery);
 }
 
 function normalizeWebhookDelivery(
-  row: WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null },
+  row: WebhookDeliveryRecord & { created_at: string | Date; delivered_at: string | Date | null; next_retry_at?: string | Date | null },
 ): WebhookDeliveryRecord {
   return {
     id: row.id,
     webhook_id: row.webhook_id,
     url: row.url,
+    format: row.format ?? "json",
     event_type: row.event_type,
     event_key: row.event_key,
     payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
@@ -1047,6 +1109,7 @@ function normalizeWebhookDelivery(
     attempts: Number(row.attempts),
     http_status: row.http_status == null ? null : Number(row.http_status),
     last_error: row.last_error ?? null,
+    next_retry_at: row.next_retry_at ? new Date(row.next_retry_at).toISOString() : null,
     created_at: new Date(row.created_at).toISOString(),
     delivered_at: row.delivered_at ? new Date(row.delivered_at).toISOString() : null,
   };
@@ -1211,5 +1274,291 @@ export async function getHealthMetrics(db: Db): Promise<HealthStoreMetrics> {
     releases,
   };
 }
+
+// --- Phase 3: Durable SSE Event Log (Last-Event-ID Replay) ---
+
+export async function recordFeedEvent(db: Db, event: FeedEvent): Promise<FeedEvent> {
+  const eventId =
+    event.id ??
+    `${event.type}:${event.release ?? event.meeting_date ?? event.speech_id ?? event.cusip ?? "evt"}:${Date.now()}:${randomUUID().slice(0, 8)}`;
+  const rows = await db.query<{ seq: string }>(
+    `insert into feed_events (event_id, event_type, release_id, payload)
+     values ($1, $2, $3, $4::jsonb)
+     on conflict (event_id) do update set payload = excluded.payload
+     returning seq::text as seq`,
+    [eventId, event.type, event.release ?? null, JSON.stringify({ ...event, id: eventId })],
+  );
+  const seq = Number(rows[0]?.seq ?? 0);
+  return { ...event, id: String(seq || eventId), seq };
+}
+
+export async function listFeedEventsSince(db: Db, sinceSeq: number, limit = 100): Promise<FeedEvent[]> {
+  const clamped = Math.min(200, Math.max(1, limit));
+  const rows = await db.query<{ seq: string; payload: FeedEvent | string }>(
+    `select seq::text as seq, payload
+     from feed_events
+     where seq > $1
+     order by seq asc
+     limit $2`,
+    [sinceSeq, clamped],
+  );
+  return rows.map((row) => {
+    const parsed = typeof row.payload === "string" ? (JSON.parse(row.payload) as FeedEvent) : row.payload;
+    return { ...parsed, id: String(row.seq), seq: Number(row.seq) };
+  });
+}
+
+// --- Phase 3: Batch Consensus Lookup (for /calendar.ics, /briefing/*, and ops alerts) ---
+
+export async function listConsensusForEntries(
+  db: Db,
+  entries: Array<{ release: string; period: string }>,
+): Promise<Map<string, Record<string, { value: number; source: string }>>> {
+  const result = new Map<string, Record<string, { value: number; source: string }>>();
+  if (!entries.length) return result;
+
+  const keys = new Set(entries.map((e) => `${e.release}:${e.period}`));
+  const releases = [...new Set(entries.map((e) => e.release))];
+
+  const [cached, overrides] = await Promise.all([
+    db.query<{ release_id: string; period: string; metric: string; value: number; source: string }>(
+      "select release_id, period, metric, value, source from consensus_cache where release_id = any($1::text[])",
+      [releases],
+    ),
+    db.query<{ release_id: string; period: string; metric: string; value: number }>(
+      "select release_id, period, metric, value from consensus_overrides where release_id = any($1::text[])",
+      [releases],
+    ),
+  ]);
+
+  for (const row of cached) {
+    const key = `${row.release_id}:${row.period}`;
+    if (!keys.has(key)) continue;
+    const bag = result.get(key) ?? {};
+    bag[row.metric] = { value: Number(row.value), source: row.source };
+    result.set(key, bag);
+  }
+  for (const row of overrides) {
+    const key = `${row.release_id}:${row.period}`;
+    if (!keys.has(key)) continue;
+    const bag = result.get(key) ?? {};
+    bag[row.metric] = { value: Number(row.value), source: "override" };
+    result.set(key, bag);
+  }
+  return result;
+}
+
+// --- Phase 3: US Treasury Auctions ---
+
+export async function upsertTreasuryAuctions(
+  db: Db,
+  auctions: TreasuryAuctionRecord[],
+): Promise<{ total: number; created: TreasuryAuctionRecord[] }> {
+  const created: TreasuryAuctionRecord[] = [];
+  for (const a of auctions) {
+    const existing = await db.query<{ cusip: string }>(
+      "select cusip from treasury_auctions where cusip = $1 and issue_date = $2",
+      [a.cusip, a.issue_date],
+    );
+    await db.query(
+      `insert into treasury_auctions
+        (cusip, issue_date, record_date, security_type, security_term, high_yield, bid_to_cover, indirect_pct, direct_pct, primary_dealer_pct, offering_amount, accepted_amount, source_url, captured_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+       on conflict (cusip, issue_date) do update set
+         high_yield = coalesce(excluded.high_yield, treasury_auctions.high_yield),
+         bid_to_cover = coalesce(excluded.bid_to_cover, treasury_auctions.bid_to_cover),
+         indirect_pct = coalesce(excluded.indirect_pct, treasury_auctions.indirect_pct),
+         direct_pct = coalesce(excluded.direct_pct, treasury_auctions.direct_pct),
+         primary_dealer_pct = coalesce(excluded.primary_dealer_pct, treasury_auctions.primary_dealer_pct),
+         offering_amount = coalesce(excluded.offering_amount, treasury_auctions.offering_amount),
+         accepted_amount = coalesce(excluded.accepted_amount, treasury_auctions.accepted_amount),
+         source_url = coalesce(excluded.source_url, treasury_auctions.source_url)`,
+      [
+        a.cusip,
+        a.issue_date,
+        a.record_date,
+        a.security_type,
+        a.security_term,
+        a.high_yield,
+        a.bid_to_cover,
+        a.indirect_pct,
+        a.direct_pct,
+        a.primary_dealer_pct,
+        a.offering_amount,
+        a.accepted_amount,
+        a.source_url,
+      ],
+    );
+    if (existing.length === 0) {
+      created.push({ ...a, headline: a.headline ?? formatAuctionHeadline(a) });
+    }
+  }
+  return { total: auctions.length, created };
+}
+
+export async function listTreasuryAuctions(
+  db: Db,
+  options?: { term?: string; limit?: number },
+): Promise<TreasuryAuctionRecord[]> {
+  const limit = Math.min(100, Math.max(1, options?.limit ?? 20));
+  const term = options?.term?.trim();
+  const rows = term
+    ? await db.query<TreasuryAuctionRecord & { captured_at: string | Date }>(
+        "select * from treasury_auctions where lower(security_term) = lower($1) order by issue_date desc limit $2",
+        [term, limit],
+      )
+    : await db.query<TreasuryAuctionRecord & { captured_at: string | Date }>(
+        "select * from treasury_auctions order by issue_date desc limit $1",
+        [limit],
+      );
+  return rows.map((row) => {
+    const rec: TreasuryAuctionRecord = {
+      cusip: row.cusip,
+      issue_date: row.issue_date,
+      record_date: row.record_date ?? null,
+      security_type: row.security_type,
+      security_term: row.security_term,
+      high_yield: num(row.high_yield),
+      bid_to_cover: num(row.bid_to_cover),
+      indirect_pct: num(row.indirect_pct),
+      direct_pct: num(row.direct_pct),
+      primary_dealer_pct: num(row.primary_dealer_pct),
+      offering_amount: num(row.offering_amount),
+      accepted_amount: num(row.accepted_amount),
+      captured_at: new Date(row.captured_at).toISOString(),
+      source_url: row.source_url ?? null,
+    };
+    rec.headline = formatAuctionHeadline(rec);
+    return rec;
+  });
+}
+
+// --- Phase 3: Daily Market Rates (Treasury Yields & Breakevens) ---
+
+export async function upsertMarketRates(db: Db, rates: MarketRateRecord[]): Promise<number> {
+  for (const r of rates) {
+    await db.query(
+      `insert into market_rates (obs_date, series, value, source, captured_at)
+       values ($1, $2, $3, $4, now())
+       on conflict (obs_date, series) do update set
+         value = excluded.value,
+         source = excluded.source,
+         captured_at = now()`,
+      [r.obs_date, r.series, r.value, r.source],
+    );
+  }
+  return rates.length;
+}
+
+export async function latestMarketRates(db: Db): Promise<MarketRateRecord[]> {
+  const rows = await db.query<MarketRateRecord & { captured_at: string | Date }>(
+    `select distinct on (series) obs_date, series, value, source, captured_at
+     from market_rates
+     order by series, obs_date desc`,
+  );
+  return rows.map((row) => ({
+    obs_date: row.obs_date,
+    series: row.series,
+    value: Number(row.value),
+    source: row.source,
+    captured_at: new Date(row.captured_at).toISOString(),
+  }));
+}
+
+export async function listMarketRates(db: Db, series: string, limit = 30): Promise<MarketRateRecord[]> {
+  const clamped = Math.min(200, Math.max(1, limit));
+  const rows = await db.query<MarketRateRecord & { captured_at: string | Date }>(
+    "select obs_date, series, value, source, captured_at from market_rates where series = $1 order by obs_date desc limit $2",
+    [series, clamped],
+  );
+  return rows.map((row) => ({
+    obs_date: row.obs_date,
+    series: row.series,
+    value: Number(row.value),
+    source: row.source,
+    captured_at: new Date(row.captured_at).toISOString(),
+  }));
+}
+
+// --- Phase 3: Ops Alerts (Dead-Man's Switch) ---
+
+export interface OpsAlertRecord {
+  id: string;
+  alert_key: string;
+  severity: "critical" | "warning" | "info";
+  area: string;
+  message: string;
+  fired_at: string;
+  resolved_at: string | null;
+}
+
+export async function upsertOpsAlert(
+  db: Db,
+  alert: { id: string; alert_key: string; severity: "critical" | "warning" | "info"; area: string; message: string },
+): Promise<{ record: OpsAlertRecord; newlyFired: boolean }> {
+  const existing = await db.query<OpsAlertRecord & { fired_at: string | Date; resolved_at: string | Date | null }>(
+    "select * from ops_alerts where alert_key = $1",
+    [alert.alert_key],
+  );
+  const wasActive = Boolean(existing[0] && !existing[0].resolved_at);
+  await db.query(
+    `insert into ops_alerts (id, alert_key, severity, area, message, fired_at, resolved_at)
+     values ($1, $2, $3, $4, $5, now(), null)
+     on conflict (alert_key) do update set
+       severity = excluded.severity,
+       message = excluded.message,
+       fired_at = case when ops_alerts.resolved_at is not null then now() else ops_alerts.fired_at end,
+       resolved_at = null`,
+    [alert.id, alert.alert_key, alert.severity, alert.area, alert.message],
+  );
+  const rows = await db.query<OpsAlertRecord & { fired_at: string | Date; resolved_at: string | Date | null }>(
+    "select * from ops_alerts where alert_key = $1",
+    [alert.alert_key],
+  );
+  const row = rows[0];
+  return {
+    newlyFired: !wasActive,
+    record: {
+      id: row.id,
+      alert_key: row.alert_key,
+      severity: row.severity,
+      area: row.area,
+      message: row.message,
+      fired_at: new Date(row.fired_at).toISOString(),
+      resolved_at: row.resolved_at ? new Date(row.resolved_at).toISOString() : null,
+    },
+  };
+}
+
+export async function resolveOpsAlert(db: Db, alertKey: string): Promise<boolean> {
+  const rows = await db.query<{ id: string }>(
+    "update ops_alerts set resolved_at = now() where alert_key = $1 and resolved_at is null returning id",
+    [alertKey],
+  );
+  return rows.length > 0;
+}
+
+export async function listOpsAlerts(db: Db, options?: { activeOnly?: boolean; limit?: number }): Promise<OpsAlertRecord[]> {
+  const limit = Math.min(100, Math.max(1, options?.limit ?? 50));
+  const rows = options?.activeOnly
+    ? await db.query<OpsAlertRecord & { fired_at: string | Date; resolved_at: string | Date | null }>(
+        "select * from ops_alerts where resolved_at is null order by fired_at desc limit $1",
+        [limit],
+      )
+    : await db.query<OpsAlertRecord & { fired_at: string | Date; resolved_at: string | Date | null }>(
+        "select * from ops_alerts order by fired_at desc limit $1",
+        [limit],
+      );
+  return rows.map((row) => ({
+    id: row.id,
+    alert_key: row.alert_key,
+    severity: row.severity,
+    area: row.area,
+    message: row.message,
+    fired_at: new Date(row.fired_at).toISOString(),
+    resolved_at: row.resolved_at ? new Date(row.resolved_at).toISOString() : null,
+  }));
+}
+
 
 

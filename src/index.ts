@@ -17,7 +17,7 @@ const db = await openDatabase().catch((error: unknown) => {
   process.exit(1);
 });
 feedEvents.on("event", (event) => {
-  void deliverWebhooks(db, getConfig().webhookSecret, event).catch((error: unknown) => {
+  void deliverWebhooks(db, getConfig().webhookSecret, event, { durable: true }).catch((error: unknown) => {
     console.error("webhook delivery failed:", error instanceof Error ? error.message : error);
   });
 });

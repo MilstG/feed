@@ -62,6 +62,64 @@
         "responses": { "200": { "description": "Calendar entries." } }
       }
     },
+    "/calendar.ics": {
+      "get": {
+        "summary": "Subscribable RFC 5545 iCalendar (.ics) feed of upcoming US macro releases with cached consensus/nowcasts.",
+        "parameters": [
+          { "name": "from", "in": "query", "schema": { "type": "string", "format": "date" } },
+          { "name": "to", "in": "query", "schema": { "type": "string", "format": "date" } }
+        ],
+        "responses": { "200": { "description": "text/calendar" } }
+      }
+    },
+    "/briefing/today": {
+      "get": {
+        "summary": "Compiled daily macro briefing: today's calendar with consensus, recent surprises, FOMC, speeches, Treasury auctions, and rates.",
+        "responses": { "200": { "description": "Daily briefing." } }
+      }
+    },
+    "/briefing/week": {
+      "get": {
+        "summary": "Compiled weekly macro briefing for the current America/New_York week.",
+        "responses": { "200": { "description": "Weekly briefing." } }
+      }
+    },
+    "/treasury/auctions": {
+      "get": {
+        "summary": "Recent US Treasury Note & Bond auction results (2Y, 5Y, 10Y, 30Y).",
+        "parameters": [
+          { "name": "term", "in": "query", "schema": { "type": "string", "example": "10-Year" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }
+        ],
+        "responses": { "200": { "description": "Treasury auctions." } }
+      }
+    },
+    "/rates/latest": {
+      "get": {
+        "summary": "Latest US Treasury yields (2Y, 5Y, 10Y, 30Y), 2s10s spread, and 5Y5Y inflation breakeven.",
+        "responses": { "200": { "description": "Latest market rates." } }
+      }
+    },
+    "/rates/{series}": {
+      "get": {
+        "summary": "Historical observations for a Treasury yield or breakeven series.",
+        "parameters": [
+          { "name": "series", "in": "path", "required": true, "schema": { "type": "string", "enum": ["ust_2y", "ust_5y", "ust_10y", "ust_30y", "spread_2s10s", "breakeven_5y5y"] } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }
+        ],
+        "responses": { "200": { "description": "Rate observations." } }
+      }
+    },
+    "/ops/alerts": {
+      "get": {
+        "summary": "Operational and dead-man's switch alerts (late releases, missing Tier-1 consensus, repeated ingest errors).",
+        "parameters": [
+          { "name": "active", "in": "query", "schema": { "type": "boolean" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }
+        ],
+        "responses": { "200": { "description": "Operational alerts." } }
+      }
+    },
     "/prints/latest": {
       "get": {
         "summary": "Latest stored print for each release.",
@@ -103,17 +161,43 @@
     },
     "/stream": {
       "get": {
-        "summary": "Server-sent events. Each print or FOMC decision emits an event.",
+        "summary": "Server-sent events with Last-Event-ID replay and optional release/type filtering.",
+        "parameters": [
+          { "name": "releases", "in": "query", "schema": { "type": "string", "example": "cpi,jobs,fomc" } },
+          { "name": "types", "in": "query", "schema": { "type": "string", "example": "print,fomc,treasury_auction" } },
+          { "name": "since_id", "in": "query", "schema": { "type": "integer" } }
+        ],
         "responses": { "200": { "description": "text/event-stream" } }
       }
     },
     "/webhooks": {
       "get": { "summary": "List webhook subscriptions.", "responses": { "200": { "description": "Subscriptions." } } },
       "post": {
-        "summary": "Register an https URL. Payloads are signed with X-Macro-Signature: sha256=<hmac of the body> using MACRO_WEBHOOK_SECRET.",
+        "summary": "Register an https webhook with optional format (json, discord, slack, telegram) and event filters.",
         "requestBody": {
           "required": true,
-          "content": { "application/json": { "schema": { "type": "object", "required": ["url"], "properties": { "url": { "type": "string", "format": "uri" } } } } }
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                  "url": { "type": "string", "format": "uri" },
+                  "format": { "type": "string", "enum": ["json", "discord", "slack", "telegram"], "default": "json" },
+                  "filters": {
+                    "type": "object",
+                    "properties": {
+                      "releases": { "type": "array", "items": { "type": "string" } },
+                      "event_types": { "type": "array", "items": { "type": "string" } },
+                      "min_surprise_abs": { "type": "number" },
+                      "speakers": { "type": "array", "items": { "type": "string" } }
+                    }
+                  },
+                  "metadata": { "type": "object" }
+                }
+              }
+            }
+          }
         },
         "responses": { "201": { "description": "Created." } }
       }

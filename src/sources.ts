@@ -9,6 +9,7 @@ import { redact } from "./config.js";
 import { atNewYork } from "./domain.js";
 import { parseBlsNewsRelease, parseFedMonetaryRss } from "./fast-parsers.js";
 import { extractFomcStatementText } from "./fomc-diff.js";
+import { fetchTextConditional } from "./http-cache.js";
 import { ismPeriodFromText, parseIsmReport } from "./ism.js";
 import {
   deriveBea,
@@ -95,6 +96,31 @@ const FRED_SERIES: Record<
     { metric: "hires", id: "JTSHIL", transform: "level", frequency: "monthly", digits: 0 },
     { metric: "quits", id: "JTSQUL", transform: "level", frequency: "monthly", digits: 0 },
   ],
+  umich: [
+    { metric: "sentiment", id: "UMCSENT", transform: "level", frequency: "monthly", digits: 1 },
+    { metric: "inflation_1y", id: "MICH", transform: "level", frequency: "monthly", digits: 1 },
+  ],
+  durable_goods: [
+    { metric: "headline_mm", id: "DGORDER", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "core_capital_mm", id: "NEWORDER", transform: "mom", frequency: "monthly", digits: 1 },
+  ],
+  housing_starts: [
+    { metric: "starts", id: "HOUST", transform: "level", frequency: "monthly", digits: 0 },
+    { metric: "permits", id: "PERMIT", transform: "level", frequency: "monthly", digits: 0 },
+    { metric: "starts_mm", id: "HOUST", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "permits_mm", id: "PERMIT", transform: "mom", frequency: "monthly", digits: 1 },
+  ],
+  industrial_production: [
+    { metric: "ip_mm", id: "INDPRO", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "manufacturing_mm", id: "IPMAN", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "capacity_util", id: "TCU", transform: "level", frequency: "monthly", digits: 1 },
+  ],
+  empire_state: [
+    { metric: "headline", id: "GACDISA066MSFRBNY", transform: "level", frequency: "monthly", digits: 1 },
+  ],
+  philly_fed: [
+    { metric: "headline", id: "GACDFSA066MSFRBPHI", transform: "level", frequency: "monthly", digits: 1 },
+  ],
 };
 
 export interface SourceBundle {
@@ -130,6 +156,16 @@ export async function fetchPrimary(release: string, config: AppConfig): Promise<
     case "ism_manufacturing":
     case "ism_services":
       return fetchIsm(release);
+    case "umich":
+    case "durable_goods":
+    case "housing_starts":
+    case "industrial_production":
+    case "empire_state":
+    case "philly_fed": {
+      const fred = await fetchFredBackup(release, config);
+      if (!fred) throw new Error(`FRED_API_KEY is required for ${release}`);
+      return fred;
+    }
     default:
       throw new Error(`No primary source for ${release}`);
   }
@@ -139,8 +175,17 @@ export async function fetchBlsNewsRelease(release: string): Promise<SourceBundle
   const slug = BLS_NEWS_SLUGS[release];
   if (!slug) return null;
   const url = `https://www.bls.gov/news.release/${slug}.nr0.htm`;
-  const html = await getText(url, true);
-  const actuals = parseBlsNewsRelease(release, html);
+  const fetched = await fetchTextConditional(
+    url,
+    {
+      "user-agent": USER_AGENT,
+      accept: "text/html,*/*",
+      ...NO_CACHE_HEADERS,
+    },
+    10_000,
+  );
+  if (fetched.notModified || !fetched.text) return null;
+  const actuals = parseBlsNewsRelease(release, fetched.text);
   if (!actuals) return null;
   return {
     actuals: [actuals],
@@ -149,6 +194,15 @@ export async function fetchBlsNewsRelease(release: string): Promise<SourceBundle
     fastPath: true,
   };
 }
+
+const FRED_PRIMARY_RELEASES = new Set([
+  "umich",
+  "durable_goods",
+  "housing_starts",
+  "industrial_production",
+  "empire_state",
+  "philly_fed",
+]);
 
 /**
  * Races all available sources for a release concurrently and resolves as soon as
@@ -165,7 +219,7 @@ export async function raceReleaseForPeriod(
     racers.push(() => fetchBlsNewsRelease(release));
   }
   racers.push(() => fetchPrimary(release, config));
-  if (FRED_SERIES[release] && config.fredApiKey) {
+  if (FRED_SERIES[release] && config.fredApiKey && !FRED_PRIMARY_RELEASES.has(release)) {
     racers.push(() => fetchFredBackup(release, config));
   }
 
