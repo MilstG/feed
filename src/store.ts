@@ -220,7 +220,7 @@ export async function listCalendar(db: Db, from: string, to: string): Promise<St
   });
 }
 
-interface HistoryRow extends Actuals {
+export interface HistoryRow extends Actuals {
   source?: string;
   sourceUrl?: string | null;
   releasedAt?: string | null;
