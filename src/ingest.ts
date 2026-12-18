@@ -25,14 +25,18 @@ import {
   getFomc,
   getFomcMinutes,
   publishLatest,
+  recordFeedEvent,
   replaceHistory,
   upsertCalendar,
   upsertFedSpeech,
   upsertFomc,
   upsertFomcMinutes,
+  upsertMarketRates,
+  upsertTreasuryAuctions,
   type FomcRecord,
   type PublishResult,
 } from "./store.js";
+import { fetchMarketRates, fetchTreasuryAuctions, type TreasuryAuctionRecord } from "./treasury.js";
 
 export interface IngestErrorDetail {
   key: string;
@@ -93,7 +97,7 @@ export async function refreshCalendars(db: Db): Promise<number> {
         existing.target_high !== saved.target_high ||
         (!existing.sep && saved.sep != null);
       if (!changed) continue;
-      emitFomcEvent(saved, !existing, "fed-calendar");
+      await emitFomcEvent(db, saved, !existing, "fed-calendar");
     }
     clearIngestError("fomc");
   } catch (error) {
@@ -105,7 +109,7 @@ export async function refreshCalendars(db: Db): Promise<number> {
 export async function prefetchConsensus(db: Db, provider: ConsensusProvider): Promise<number> {
   let total = 0;
 
-  // 1. Free public nowcast fallbacks (Cleveland Fed CPI/PCE + Atlanta Fed GDPNow)
+  // 1. Free public nowcast fallbacks (Cleveland Fed CPI/PCE + Atlanta Fed GDPNow + NY Fed Nowcast)
   // Always lower priority than Trading Economics and manual overrides.
   try {
     const nowcasts = await fetchNowcastConsensus();
@@ -141,7 +145,14 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
   await pollFedSpeeches(db, false).catch((error: unknown) => {
     recordIngestError("speeches", error);
   });
-  for (const release of [
+  await pollTreasuryAuctions(db, false).catch((error: unknown) => {
+    recordIngestError("treasury", error);
+  });
+  await pollMarketRates(db, config).catch((error: unknown) => {
+    recordIngestError("rates", error);
+  });
+
+  const releases = [
     "cpi",
     "jobs",
     "ppi",
@@ -153,7 +164,19 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
     "claims",
     "ism_manufacturing",
     "ism_services",
-  ]) {
+  ];
+  if (config.fredApiKey) {
+    releases.push(
+      "umich",
+      "durable_goods",
+      "housing_starts",
+      "industrial_production",
+      "empire_state",
+      "philly_fed",
+    );
+  }
+
+  for (const release of releases) {
     try {
       await ingestRelease(db, release, config, provider, "backfill");
       clearIngestError(release);
@@ -213,7 +236,7 @@ export async function ingestRelease(
 
   // Emit IMMEDIATELY without blocking on consensus HTTP requests
   if (result.changed && result.print) {
-    const event: FeedEvent = {
+    await publishFeedEvent(db, {
       type: "print",
       release,
       period: result.print.period,
@@ -223,8 +246,7 @@ export async function ingestRelease(
       source: bundle.source,
       lag_ms: result.print.lag_ms,
       print: result.print,
-    };
-    feedEvents.emit("event", event);
+    });
   }
 
   // If a fast-path HTML release beat the timeseries API, reconcile revisions quietly later
@@ -275,7 +297,7 @@ export async function pollFomcMeeting(
     (!existing.sep && saved.sep != null);
 
   if (changed) {
-    emitFomcEvent(saved, !existing, "fed-direct");
+    await emitFomcEvent(db, saved, !existing, "fed-direct");
   }
 
   const complete = !isSep || saved.sep != null;
@@ -293,7 +315,7 @@ export async function pollFomcMinutesMeeting(
   const saved = await upsertFomcMinutes(db, fetched);
   const created = !existing;
   if (created) {
-    const event: FeedEvent = {
+    await publishFeedEvent(db, {
       type: "fomc_minutes",
       meeting_date: saved.meeting_date,
       created: true,
@@ -301,8 +323,7 @@ export async function pollFomcMinutesMeeting(
       headline: saved.headline,
       source: "fed-direct",
       fomc_minutes: saved,
-    };
-    feedEvents.emit("event", event);
+    });
   }
   return { minutes: saved, created };
 }
@@ -318,7 +339,7 @@ export async function pollFedSpeeches(
     if (result.created) {
       created.push(result.speech);
       if (emitEvents) {
-        const event: FeedEvent = {
+        await publishFeedEvent(db, {
           type: "speech",
           speech_id: result.speech.id,
           created: true,
@@ -326,8 +347,7 @@ export async function pollFedSpeeches(
           headline: `${result.speech.speaker}: ${result.speech.title}`,
           source: "fed-rss",
           speech: result.speech,
-        };
-        feedEvents.emit("event", event);
+        });
       }
     }
   }
@@ -335,8 +355,45 @@ export async function pollFedSpeeches(
   return { total: speeches.length, created };
 }
 
-function emitFomcEvent(decision: FomcRecord, created: boolean, source: string): void {
-  const event: FeedEvent = {
+export async function pollTreasuryAuctions(
+  db: Db,
+  emitEvents = true,
+): Promise<{ total: number; created: TreasuryAuctionRecord[] }> {
+  const auctions = await fetchTreasuryAuctions();
+  const result = await upsertTreasuryAuctions(db, auctions);
+  if (emitEvents) {
+    for (const auction of result.created) {
+      await publishFeedEvent(db, {
+        type: "treasury_auction",
+        cusip: auction.cusip,
+        period: auction.issue_date,
+        created: true,
+        at: new Date().toISOString(),
+        headline: auction.headline,
+        source: "treasury-fiscal-data",
+        treasury_auction: auction,
+      });
+    }
+  }
+  clearIngestError("treasury");
+  return result;
+}
+
+export async function pollMarketRates(db: Db, config: AppConfig): Promise<{ count: number }> {
+  const rates = await fetchMarketRates(config);
+  const count = await upsertMarketRates(db, rates);
+  clearIngestError("rates");
+  return { count };
+}
+
+export async function publishFeedEvent(db: Db, event: FeedEvent): Promise<FeedEvent> {
+  const persisted = await recordFeedEvent(db, event).catch(() => event);
+  feedEvents.emit("event", persisted);
+  return persisted;
+}
+
+async function emitFomcEvent(db: Db, decision: FomcRecord, created: boolean, source: string): Promise<void> {
+  await publishFeedEvent(db, {
     type: "fomc",
     meeting_date: decision.meeting_date,
     created,
@@ -345,8 +402,7 @@ function emitFomcEvent(decision: FomcRecord, created: boolean, source: string): 
     source,
     lag_ms: decision.lag_ms ?? null,
     fomc: decision,
-  };
-  feedEvents.emit("event", event);
+  });
 }
 
 async function loadBundle(release: string, config: AppConfig): Promise<SourceBundle> {

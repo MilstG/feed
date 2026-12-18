@@ -11,10 +11,14 @@ import {
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
+  pollMarketRates,
+  pollTreasuryAuctions,
   prefetchConsensus,
   recordIngestError,
   refreshCalendars,
 } from "./ingest.js";
+import { evaluateOpsAlerts } from "./ops-alerts.js";
+import { processDueWebhookRetries } from "./server.js";
 import { getFomc, getFomcMinutes, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
 
 const PRE_WINDOW_MS = 2_000;
@@ -162,6 +166,58 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
         })
         .finally(() => {
           inFlight.delete(speechKey);
+        });
+    }
+
+    // Poll US Treasury auctions every 15 minutes
+    const treasuryKey = "treasury:auctions";
+    if (!inFlight.has(treasuryKey) && nowMs >= (nextPollAt.get(treasuryKey) ?? 0)) {
+      inFlight.add(treasuryKey);
+      nextPollAt.set(treasuryKey, nowMs + 15 * 60_000);
+      void pollTreasuryAuctions(db, true)
+        .catch((error: unknown) => {
+          recordIngestError("treasury", error);
+        })
+        .finally(() => {
+          inFlight.delete(treasuryKey);
+        });
+    }
+
+    // Poll daily Treasury yield curve & breakevens every 30 minutes
+    const ratesKey = "treasury:rates";
+    if (!inFlight.has(ratesKey) && nowMs >= (nextPollAt.get(ratesKey) ?? 0)) {
+      inFlight.add(ratesKey);
+      nextPollAt.set(ratesKey, nowMs + 30 * 60_000);
+      void pollMarketRates(db, config)
+        .catch((error: unknown) => {
+          recordIngestError("rates", error);
+        })
+        .finally(() => {
+          inFlight.delete(ratesKey);
+        });
+    }
+
+    // Drain durable Postgres webhook retry queue every 5 seconds
+    const retryKey = "webhooks:retries";
+    if (config.webhookSecret && !inFlight.has(retryKey) && nowMs >= (nextPollAt.get(retryKey) ?? 0)) {
+      inFlight.add(retryKey);
+      nextPollAt.set(retryKey, nowMs + 5_000);
+      void processDueWebhookRetries(db, config.webhookSecret)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight.delete(retryKey);
+        });
+    }
+
+    // Evaluate dead-man's switch & operational alerts every 2 minutes
+    const opsKey = "ops:alerts";
+    if (!inFlight.has(opsKey) && nowMs >= (nextPollAt.get(opsKey) ?? 0)) {
+      inFlight.add(opsKey);
+      nextPollAt.set(opsKey, nowMs + 2 * 60_000);
+      void evaluateOpsAlerts(db, config, { now })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight.delete(opsKey);
         });
     }
 
