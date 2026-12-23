@@ -321,7 +321,9 @@ async function isEntryCaptured(db: Db, entry: StoredCalendarEntry): Promise<bool
     return Boolean(existing);
   }
   const existing = await getPrint(db, entry.release, entry.period);
-  return Boolean(existing && existing.source !== "seed");
+  if (!existing || existing.source === "seed") return false;
+  if (entry.estimate && existing.estimate !== entry.estimate) return false;
+  return true;
 }
 
 async function runEntryPoll(
@@ -344,6 +346,7 @@ async function runEntryPoll(
   await ingestRelease(db, entry.release, config, provider, "poll", {
     targetPeriod: entry.period,
     scheduledAt: scheduledIso,
+    estimate: entry.estimate,
   });
   clearIngestError(entry.release);
 }

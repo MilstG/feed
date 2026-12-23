@@ -78,9 +78,16 @@ export function parseClevelandFedNowcast(html: string): ConsensusPoint[] {
     const pceCol = header.findIndex((c) => c === "pce");
     const corePceCol = header.findIndex((c) => c === "core pce");
 
-    // Detect whether this table is MoM or YoY by checking surrounding context or caption/preceding heading
+    // Detect whether this table is MoM or YoY by checking <caption> inside the table first,
+    // then falling back to preceding heading/context before <table>.
+    const captionMatch = /<caption[^>]*>([\s\S]*?)<\/caption>/i.exec(table);
+    const caption = captionMatch ? cleanCell(captionMatch[1]).toLowerCase() : "";
     const contextBefore = html.slice(Math.max(0, tablePos - 500), tablePos).toLowerCase();
-    const isYoy = /year-over-year|12-month|y\/y|yoy/.test(contextBefore);
+    const labelText = caption || contextBefore;
+    if (/quarterly|annualized/.test(labelText) || header[0] === "quarter") continue;
+    const isYoy = /year-over-year|12-month|y\/y|yoy/.test(labelText);
+    const isMom = /month-over-month|1-month|m\/m|mom/.test(labelText);
+    if (!isYoy && !isMom) continue;
     const suffix = isYoy ? "yy" : "mm";
 
     for (const row of rows.slice(headerIdx + 1)) {
@@ -110,10 +117,12 @@ export function parseClevelandFedNowcast(html: string): ConsensusPoint[] {
  * growth estimate (seasonally adjusted annual rate).
  */
 export function parseAtlantaFedGdpNow(html: string): ConsensusPoint[] {
-  const text = html
+  const altTexts = [...html.matchAll(/\balt="([^"]*)"/gi)].map((m) => m[1]).join(" ");
+  const bodyText = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<[^>]+>/g, " ");
+  const text = `${bodyText} ${altTexts}`
     .replace(/&nbsp;/gi, " ")
     .replace(/\s+/g, " ")
     .trim();

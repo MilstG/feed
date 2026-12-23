@@ -16,6 +16,7 @@ import {
   fetchFredBackup,
   fetchPrimary,
   fetchRecentFomc,
+  isBeaGdpEstimatePublished,
   raceReleaseForPeriod,
   type SourceBundle,
 } from "./sources.js";
@@ -189,6 +190,7 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
 export interface IngestPollOptions {
   targetPeriod?: string;
   scheduledAt?: string | null;
+  estimate?: string | null;
 }
 
 export async function ingestRelease(
@@ -202,6 +204,20 @@ export async function ingestRelease(
   let bundle: SourceBundle;
   let needsReconcile = false;
 
+  // For BEA GDP revision estimates (second/third/updated), the period already exists in BEA's NIPA API
+  // from the earlier estimate. Confirm via BEA's official RSS feed that the new estimate is actually live
+  // before pulling the NIPA table so we never re-emit stale prior-estimate numbers at T-2s..T+0s.
+  if (
+    mode === "poll" &&
+    release === "gdp" &&
+    options?.targetPeriod &&
+    options.estimate &&
+    options.estimate !== "advance"
+  ) {
+    const published = await isBeaGdpEstimatePublished(options.targetPeriod, options.estimate);
+    if (published === false) return null;
+  }
+
   if (mode === "poll" && options?.targetPeriod) {
     const raced = await raceReleaseForPeriod(release, options.targetPeriod, config);
     if (!raced) return null;
@@ -213,6 +229,10 @@ export async function ingestRelease(
 
   const rows = bundle.actuals.map((row) => ({
     ...row,
+    estimate:
+      options?.estimate && options.targetPeriod && row.period === options.targetPeriod
+        ? options.estimate
+        : row.estimate,
     source: bundle.source,
     sourceUrl: row.sourceUrl ?? bundle.sourceUrl,
   }));

@@ -69,8 +69,8 @@ const FRED_SERIES: Record<
   jobs: [
     { metric: "nfp", id: "PAYEMS", transform: "diff", frequency: "monthly", digits: 0 },
     { metric: "unemployment", id: "UNRATE", transform: "level", frequency: "monthly", digits: 1 },
-    { metric: "ahe_mm", id: "AHETPI", transform: "mom", frequency: "monthly" },
-    { metric: "ahe_yy", id: "AHETPI", transform: "yoy", frequency: "monthly" },
+    { metric: "ahe_mm", id: "CES0500000003", transform: "mom", frequency: "monthly" },
+    { metric: "ahe_yy", id: "CES0500000003", transform: "yoy", frequency: "monthly" },
   ],
   claims: [
     { metric: "initial", id: "ICSA", transform: "level", frequency: "weekly", digits: 0 },
@@ -341,6 +341,39 @@ async function fetchBea(release: string, config: AppConfig): Promise<SourceBundl
     source: "bea",
     sourceUrl: "https://apps.bea.gov/api/data/",
   };
+}
+
+const QUARTER_ORDINAL: Record<string, string> = {
+  Q1: "(?:1st|first)",
+  Q2: "(?:2nd|second)",
+  Q3: "(?:3rd|third)",
+  Q4: "(?:4th|fourth)",
+};
+
+export function hasBeaGdpEstimateInRss(xml: string, period: string, estimate: string): boolean {
+  const match = /^(\d{4})-(Q[1-4])$/.exec(period);
+  if (!match) return false;
+  const year = match[1];
+  const ordinal = QUARTER_ORDINAL[match[2]];
+  if (!ordinal) return false;
+  const estPattern = new RegExp(`\\b${estimate}\\b`, "i");
+  const periodPattern = new RegExp(`${ordinal}\\s+quarter(?:\\s+and\\s+year)?\\s+${year}`, "i");
+  for (const item of xml.split(/<item[\s>]/i).slice(1)) {
+    const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(item)?.[1] ?? "";
+    if (!/\bgdp\b|gross domestic product/i.test(title)) continue;
+    if (/by state|by county/i.test(title) && !/third estimate/i.test(title)) continue;
+    if (estPattern.test(title) && periodPattern.test(title)) return true;
+  }
+  return false;
+}
+
+export async function isBeaGdpEstimatePublished(period: string, estimate: string): Promise<boolean | null> {
+  try {
+    const xml = await getText("https://apps.bea.gov/rss/rss.xml", true);
+    return hasBeaGdpEstimateInRss(xml, period, estimate);
+  } catch {
+    return null;
+  }
 }
 
 async function fetchCensus(config: AppConfig): Promise<SourceBundle> {

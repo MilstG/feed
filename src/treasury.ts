@@ -74,6 +74,7 @@ export function parseTreasuryAuctions(payload: unknown): TreasuryAuctionRecord[]
 
     const highYield = parseNum(row.high_yield ?? row.high_investment_rate);
     const bidToCover = parseNum(row.bid_to_cover_ratio);
+    if (highYield == null && bidToCover == null) continue;
     const offeringAmount = parseNum(row.offering_amt);
     const acceptedAmount = parseNum(row.total_accepted);
     const indirectAccepted = parseNum(row.indirect_bidder_accepted);

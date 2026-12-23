@@ -64,8 +64,8 @@ export function blsCalculations(payload: unknown): Map<string, { mom?: number; y
 }
 
 function blsPeriod(year: string, period: string): string | null {
-  if (/^M\d{2}$/.test(period)) return `${year}-${period.slice(1)}`;
-  if (/^Q\d{2}$/.test(period)) return `${year}-Q${Number(period.slice(1))}`;
+  if (/^M(0[1-9]|1[0-2])$/.test(period)) return `${year}-${period.slice(1)}`;
+  if (/^Q0[1-4]$/.test(period)) return `${year}-Q${Number(period.slice(1))}`;
   return null;
 }
 
@@ -222,22 +222,27 @@ export function deriveBea(rows: BeaRow[]): { pce: Actuals[]; gdp: Actuals[] } {
     if (!period || value == null) continue;
     const description = (row.LineDescription ?? "").toLowerCase();
     const table = row.TableName ?? "";
-    const core = description.includes("excluding food and energy");
-    const headline = description.startsWith("personal consumption expenditures") && !core;
+    const marketBased = description.includes("market-based");
+    const core = description.includes("excluding food and energy") && !marketBased && !description.includes("housing");
+    const headline =
+      (row.LineNumber === "1" || description.startsWith("personal consumption expenditures")) &&
+      !core &&
+      !marketBased &&
+      !description.includes("excluding");
     if (table === "T20807" && (row.Frequency === "M" || period.includes("-"))) {
       const bucket = priceMom.get(period) ?? {};
       if (core) bucket.core = value;
-      else if (headline || row.LineNumber === "1") bucket.headline = value;
+      else if (headline && (bucket.headline == null || row.LineNumber === "1")) bucket.headline = value;
       priceMom.set(period, bucket);
     }
     if (table === "T20804") {
       const bucket = priceIndex.get(period) ?? {};
       if (core) bucket.core = value;
-      else if (headline || row.LineNumber === "1") bucket.headline = value;
+      else if (headline && (bucket.headline == null || row.LineNumber === "1")) bucket.headline = value;
       priceIndex.set(period, bucket);
     }
-    if ((table === "T20805" || table === "T20600") && (headline || row.LineNumber === "1") && !core) {
-      spending.set(period, value);
+    if ((table === "T20805" || table === "T20600") && headline) {
+      if (!spending.has(period) || row.LineNumber === "1") spending.set(period, value);
     }
     if (table === "T10101" && (description.includes("gross domestic product") || row.LineNumber === "1") && !description.includes("deflator")) {
       if (!gdp.has(period) || row.LineNumber === "1") gdp.set(period, value);
@@ -405,6 +410,10 @@ export function fredActuals(
   digits = 1,
 ): Actuals[] {
   const sorted = [...points].sort((a, b) => a.date.localeCompare(b.date));
+  const byPeriod = new Map<string, number>();
+  for (const point of sorted) {
+    byPeriod.set(fredPeriod(point.date, frequency), point.value);
+  }
   const actuals: Actuals[] = [];
   for (let index = 0; index < sorted.length; index += 1) {
     const current = sorted[index];
@@ -413,14 +422,37 @@ export function fredActuals(
       actuals.push({ period, values: { [metric]: digits === 0 ? roundTo(current.value, 0) : current.value } });
       continue;
     }
-    const lag = transform === "yoy" ? (frequency === "monthly" ? 12 : 4) : 1;
-    const previous = sorted[index - lag];
-    if (!previous) continue;
+    let previousValue: number | undefined;
+    if (frequency === "monthly") {
+      const priorKey = transform === "yoy" ? previousYear(period) : previousMonth(period);
+      previousValue = priorKey ? byPeriod.get(priorKey) : undefined;
+    } else if (frequency === "quarterly") {
+      const priorKey = transform === "yoy" ? previousQuarterYear(period) : previousQuarter(period);
+      previousValue = priorKey ? byPeriod.get(priorKey) : undefined;
+    } else {
+      const lag = transform === "yoy" ? 52 : 1;
+      previousValue = sorted[index - lag]?.value;
+    }
+    if (previousValue == null || (transform !== "diff" && previousValue === 0)) continue;
     const value =
-      transform === "diff" ? roundTo(current.value - previous.value, 0) : percentChange(current.value, previous.value, digits);
+      transform === "diff" ? roundTo(current.value - previousValue, 0) : percentChange(current.value, previousValue, digits);
     actuals.push({ period, values: { [metric]: value } });
   }
   return actuals;
+}
+
+function previousQuarter(period: string): string | null {
+  const match = /^(\d{4})-Q([1-4])$/.exec(period);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const q = Number(match[2]);
+  return q === 1 ? `${year - 1}-Q4` : `${year}-Q${q - 1}`;
+}
+
+function previousQuarterYear(period: string): string | null {
+  const match = /^(\d{4})-Q([1-4])$/.exec(period);
+  if (!match) return null;
+  return `${Number(match[1]) - 1}-Q${match[2]}`;
 }
 
 function fredPeriod(date: string, frequency: "monthly" | "weekly" | "quarterly"): string {
@@ -623,12 +655,12 @@ export function parseFomcStatement(html: string): FomcDecision | null {
     .replace(/&#x27;|&rsquo;/g, "'")
     .replace(/\s+/g, " ");
   const action =
-    /decided to (raise|lower|maintain) the target range for the federal funds rate(?: by ([0-9/.\- ]+?) (?:percentage point|basis points?))? (?:to|at) ([0-9/.\-]+) to ([0-9/.\-]+) percent/i.exec(
+    /decided to (raise|lower|maintain) the target range for the federal funds rate(?: by ([0-9/.\- ]+?) (percentage points?|basis points?))? (?:to|at) ([0-9/.\-]+) to ([0-9/.\-]+) percent/i.exec(
       text,
     );
   if (!action) return null;
   const direction = action[1].toLowerCase();
-  const changeBps = direction === "maintain" ? 0 : signedBps(direction, action[2] ?? "");
+  const changeBps = direction === "maintain" ? 0 : signedBps(direction, action[2] ?? "", action[3] ?? "");
   const tally = /by an?\s+(\d+)\s*-\s*(\d+)\s+vote/i.exec(text);
   const dissentStart = /Voting against.*?(?:was|were)\s+/i.exec(text);
   let dissentClause = "";
@@ -659,8 +691,8 @@ export function parseFomcStatement(html: string): FomcDecision | null {
         .filter((name) => name && !/^none$/i.test(name))
     : [];
   return {
-    targetLow: parseFedNumber(action[3]),
-    targetHigh: parseFedNumber(action[4]),
+    targetLow: parseFedNumber(action[4]),
+    targetHigh: parseFedNumber(action[5]),
     changeBps,
     voteFor: tally ? Number(tally[1]) : null,
     voteAgainst: tally ? Number(tally[2]) : dissents.length || null,
@@ -668,9 +700,10 @@ export function parseFomcStatement(html: string): FomcDecision | null {
   };
 }
 
-function signedBps(direction: string, raw: string): number {
-  const magnitude = /basis point/i.test(raw) ? Number(raw) : fractionToBps(raw);
-  return direction === "lower" ? -magnitude : magnitude;
+function signedBps(direction: string, raw: string, unit = ""): number {
+  const magnitude = /basis point/i.test(unit) || /basis point/i.test(raw) ? Number(raw.trim()) : fractionToBps(raw);
+  const safe = Number.isFinite(magnitude) ? magnitude : 0;
+  return direction === "lower" ? -safe : safe;
 }
 
 function fractionToBps(raw: string): number {

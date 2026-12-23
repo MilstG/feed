@@ -307,11 +307,12 @@ export async function publishLatest(
   if (!latest || !definition) return { created: false, revised: false, changed: false, print: null };
   const previous = ordered.at(-2);
   return db.tx(async (query) => {
-    const storedLatest = await query<{ period: string }>(
-      "select period from release_prints where release_id = $1 order by period desc limit 1",
+    const storedLatest = await query<{ period: string; estimate: string | null }>(
+      "select period, estimate from release_prints where release_id = $1 order by period desc limit 1",
       [release],
     );
     const already = storedLatest[0]?.period === latest.period;
+    const estimateChanged = Boolean(already && latest.estimate && storedLatest[0]?.estimate !== latest.estimate);
     const priorPeriod = previous?.period ?? previousPeriod(latest.period);
     const storedPrevious = priorPeriod ? await metricMap(query, release, priorPeriod) : {};
     let revised = false;
@@ -329,7 +330,7 @@ export async function publishLatest(
       }
     }
     const existingLatest = already ? await metricMap(query, release, latest.period) : {};
-    let changed = !already;
+    let changed = !already || estimateChanged;
     if (already) {
       for (const [metric, value] of Object.entries(latest.values)) {
         if (existingLatest[metric] !== value) changed = true;
@@ -342,10 +343,10 @@ export async function publishLatest(
       `insert into release_prints (release_id, period, released_at, captured_at, scheduled_at, lag_ms, source, source_url, estimate, detail)
        values ($1, $2, coalesce($3::timestamptz, now()), $4::timestamptz, $5::timestamptz, $6, $7, $8, $9, $10::jsonb)
        on conflict (release_id, period) do update set
-         released_at = coalesce(release_prints.released_at, excluded.released_at),
-         captured_at = coalesce(release_prints.captured_at, excluded.captured_at),
-         scheduled_at = coalesce(release_prints.scheduled_at, excluded.scheduled_at),
-         lag_ms = coalesce(release_prints.lag_ms, excluded.lag_ms),
+         released_at = case when $11 then coalesce(excluded.released_at, now()) else coalesce(release_prints.released_at, excluded.released_at) end,
+         captured_at = case when $11 then excluded.captured_at else coalesce(release_prints.captured_at, excluded.captured_at) end,
+         scheduled_at = case when $11 then excluded.scheduled_at else coalesce(release_prints.scheduled_at, excluded.scheduled_at) end,
+         lag_ms = case when $11 then excluded.lag_ms else coalesce(release_prints.lag_ms, excluded.lag_ms) end,
          source = excluded.source,
          source_url = coalesce(excluded.source_url, release_prints.source_url),
          estimate = coalesce(excluded.estimate, release_prints.estimate),
@@ -361,6 +362,7 @@ export async function publishLatest(
         latest.sourceUrl ?? null,
         latest.estimate ?? null,
         JSON.stringify(latest.detail ?? {}),
+        estimateChanged,
       ],
     );
     const cachedConsensus = await loadConsensusForPeriod(query, release, latest.period);
@@ -450,11 +452,26 @@ export async function applyConsensus(
       [point.release, point.period, point.metric],
     );
     if (override.length) continue;
-    await db.query(
-      `update print_metrics set consensus = $4
-       where release_id = $1 and period = $2 and metric = $3 and consensus is null`,
-      [point.release, point.period, point.metric, point.consensus],
-    );
+    if (source === "nowcast") {
+      await db.query(
+        `update print_metrics set consensus = $4
+         where release_id = $1 and period = $2 and metric = $3
+           and (
+             consensus is null
+             or exists (
+               select 1 from consensus_cache c
+               where c.release_id = $1 and c.period = $2 and c.metric = $3 and c.source = 'nowcast'
+             )
+           )`,
+        [point.release, point.period, point.metric, point.consensus],
+      );
+    } else {
+      await db.query(
+        `update print_metrics set consensus = $4
+         where release_id = $1 and period = $2 and metric = $3 and consensus is null`,
+        [point.release, point.period, point.metric, point.consensus],
+      );
+    }
   }
 }
 

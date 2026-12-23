@@ -136,7 +136,9 @@ async function isCaptured(db: Db, entry: StoredCalendarEntry): Promise<boolean> 
   if (entry.release === "fomc") return Boolean(await getFomc(db, entry.date));
   if (entry.release === "fomc_minutes") return Boolean(await getFomcMinutes(db, entry.period));
   const print = await getPrint(db, entry.release, entry.period);
-  return Boolean(print && print.source !== "seed");
+  if (!print || print.source === "seed") return false;
+  if (entry.estimate && print.estimate !== entry.estimate) return false;
+  return true;
 }
 
 async function dispatchOpsWebhook(
