@@ -440,4 +440,39 @@ describe("Phase 3 End-to-End: API routes, SSE replay, durable retries, scoped ke
     expect(res3.resolved).toContain("late_release:cpi:2027-06");
     expect((await listOpsAlerts(db, { activeOnly: true })).some((a) => a.alert_key === "late_release:cpi:2027-06")).toBe(false);
   });
+
+  it("auto-resolves missing_consensus once release time passes and late_release after its 6h window", async () => {
+    await upsertCalendar(db, [
+      {
+        release: "gdp",
+        period: "2027-Q2",
+        date: "2027-09-23",
+        time: "08:30",
+        agency: "BEA",
+        estimate: "third",
+        sourceUrl: "test",
+      },
+    ]);
+
+    // Fires at T-1m when no consensus is cached
+    const tMinus1 = DateTime.fromISO("2027-09-23T08:29:00", { zone: ZONE });
+    const fired = await evaluateOpsAlerts(db, { opsWebhookUrl: "" }, { now: tMinus1 });
+    expect(fired.fired.some((a) => a.alert_key === "missing_consensus:gdp:2027-Q2")).toBe(true);
+
+    // At T+1m (release time passed) -> missing_consensus auto-resolves even without consensus arriving
+    const tPlus1 = DateTime.fromISO("2027-09-23T08:31:00", { zone: ZONE });
+    const afterRelease = await evaluateOpsAlerts(db, { opsWebhookUrl: "" }, { now: tPlus1 });
+    expect(afterRelease.resolved).toContain("missing_consensus:gdp:2027-Q2");
+    expect((await listOpsAlerts(db, { activeOnly: true })).some((a) => a.alert_key === "missing_consensus:gdp:2027-Q2")).toBe(false);
+
+    // Fires late_release at T+10m, then auto-resolves once past the T+6h window
+    const tPlus10 = DateTime.fromISO("2027-09-23T08:40:00", { zone: ZONE });
+    const lateFired = await evaluateOpsAlerts(db, { opsWebhookUrl: "" }, { now: tPlus10 });
+    expect(lateFired.fired.some((a) => a.alert_key === "late_release:gdp:2027-Q2")).toBe(true);
+
+    const tPlus7h = DateTime.fromISO("2027-09-23T15:30:00", { zone: ZONE });
+    const lateExpired = await evaluateOpsAlerts(db, { opsWebhookUrl: "" }, { now: tPlus7h });
+    expect(lateExpired.resolved).toContain("late_release:gdp:2027-Q2");
+    expect((await listOpsAlerts(db, { activeOnly: true })).some((a) => a.alert_key === "late_release:gdp:2027-Q2")).toBe(false);
+  });
 });

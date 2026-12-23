@@ -44,6 +44,8 @@ export async function evaluateOpsAlerts(
 
   const fired: OpsAlertRecord[] = [];
   const resolved: string[] = [];
+  const activeLateKeys = new Set<string>();
+  const activeMissingKeys = new Set<string>();
 
   for (const entry of entries) {
     const scheduled = atNewYork(entry.date, entry.time);
@@ -54,6 +56,7 @@ export async function evaluateOpsAlerts(
     if (msSince >= 5 * 60_000 && msSince <= 6 * 60 * 60_000) {
       const captured = await isCaptured(db, entry);
       if (!captured) {
+        activeLateKeys.add(lateKey);
         const minsLate = Math.round(msSince / 60_000);
         const alert = await upsertOpsAlert(db, {
           id: randomUUID(),
@@ -77,6 +80,7 @@ export async function evaluateOpsAlerts(
       const cached = consensusMap.get(`${entry.release}:${entry.period}`);
       const hasConsensus = Boolean(cached && Object.keys(cached).length > 0);
       if (!hasConsensus) {
+        activeMissingKeys.add(missingKey);
         const minsUntil = Math.max(1, Math.round(-msSince / 60_000));
         const alert = await upsertOpsAlert(db, {
           id: randomUUID(),
@@ -117,6 +121,10 @@ export async function evaluateOpsAlerts(
   const openAlerts = await listOpsAlerts(db, { activeOnly: true, limit: 100 });
   for (const open of openAlerts) {
     if (open.alert_key.startsWith("ingest_error:") && !activeErrorKeys.has(open.alert_key)) {
+      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
+    } else if (open.alert_key.startsWith("missing_consensus:") && !activeMissingKeys.has(open.alert_key)) {
+      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
+    } else if (open.alert_key.startsWith("late_release:") && !activeLateKeys.has(open.alert_key)) {
       if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
     }
   }
