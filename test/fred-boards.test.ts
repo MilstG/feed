@@ -304,4 +304,23 @@ describe("FRED board HTTP routes, persistence, and webhook filtering", () => {
     const rows = await listWebhookDeliveries(db, { limit: 10 });
     expect(rows.some((r) => r.event_type === "fred_board" && r.event_key === "fred:liquidity:1768921200000")).toBe(true);
   });
+
+  it("renders FRED board panels in /status and /dashboard with valid inline JS", async () => {
+    const statusRes = await app.inject({ method: "GET", url: "/status" });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.body).toContain('id="fred-boards-body"');
+    expect(statusRes.body).toContain("renderFredBoards");
+    const statusScript = statusRes.body.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    expect(statusScript.length).toBeGreaterThan(100);
+    expect(() => new Function(statusScript)).not.toThrow();
+
+    const dashRes = await app.inject({ method: "GET", url: "/dashboard" });
+    expect(dashRes.statusCode).toBe(200);
+    expect(dashRes.body).toContain('id="liquidity-box"');
+    expect(dashRes.body).toContain('id="housing-box"');
+    expect(dashRes.body).toContain('id="vix-box"');
+    const dashScript = dashRes.body.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    expect(dashScript.length).toBeGreaterThan(100);
+    expect(() => new Function(dashScript)).not.toThrow();
+  });
 });
