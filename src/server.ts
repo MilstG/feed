@@ -18,6 +18,7 @@ import {
   type WebhookFilter,
   type WebhookFormat,
 } from "./formatters.js";
+import type { HousingBoardPayload, LiquidityBoardPayload, VixBoardPayload } from "./fred-boards.js";
 import { HEALTH_DASHBOARD_HTML } from "./health-ui.js";
 import { renderCalendarIcs } from "./ical.js";
 import {
@@ -27,8 +28,11 @@ import {
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
+  pollHousingBoard,
+  pollLiquidityBoard,
   pollMarketRates,
   pollTreasuryAuctions,
+  pollVixBoard,
 } from "./ingest.js";
 import { schedulerStatus } from "./scheduler.js";
 import {
@@ -37,6 +41,7 @@ import {
   deleteWebhook,
   getFomc,
   getFomcMinutes,
+  getFredSnapshot,
   getHealthMetrics,
   getPrint,
   getWebhookDelivery,
@@ -49,6 +54,7 @@ import {
   listDueWebhookDeliveries,
   listFedSpeeches,
   listFeedEventsSince,
+  listFredSnapshotMeta,
   listMarketRates,
   listOpsAlerts,
   listPrints,
@@ -277,6 +283,24 @@ export function buildServer(db: Db): FastifyInstance {
       });
     }
 
+    const fredMetaRows = await listFredSnapshotMeta(db).catch(() => []);
+    const fredMetaByBoard = new Map(fredMetaRows.map((row) => [row.board, row]));
+    const fredBoards = Object.fromEntries(
+      (["housing", "liquidity", "vix"] as const).map((board) => {
+        const meta = fredMetaByBoard.get(board);
+        return [
+          board,
+          {
+            available: Boolean(meta),
+            data_ts: meta?.data_ts ?? null,
+            as_of: meta?.as_of ?? null,
+            updated_at: meta?.updated_at ?? null,
+            error: ingestErrors.get(board) ?? null,
+          },
+        ];
+      }),
+    );
+
     const hasCritical = issues.some((i) => i.severity === "critical");
     const hasWarning = issues.some((i) => i.severity === "warning");
     const status: "healthy" | "degraded" | "unhealthy" = hasCritical ? "unhealthy" : hasWarning ? "degraded" : "healthy";
@@ -315,6 +339,7 @@ export function buildServer(db: Db): FastifyInstance {
         },
       },
       releases: releaseRows,
+      fred_boards: fredBoards,
       webhooks: webhooksSummary,
       latency,
       ingest_errors: Object.fromEntries(ingestErrors),
@@ -343,6 +368,9 @@ export function buildServer(db: Db): FastifyInstance {
       "GET /treasury/auctions?term=&limit=",
       "GET /rates/latest",
       "GET /rates/:series?limit=",
+      "GET /housing",
+      "GET /liquidity",
+      "GET /vix?since=",
       "GET /ops/alerts?active=&limit=",
       "GET /stream?releases=&types=&since_id=",
       "POST /webhooks",
@@ -413,6 +441,57 @@ export function buildServer(db: Db): FastifyInstance {
     if (!RATE_SERIES_META[series]) return reply.code(404).send({ error: "unknown_series" });
     const limit = clampLimit((request.query as { limit?: string }).limit);
     return { series, meta: RATE_SERIES_META[series], observations: await listMarketRates(db, series, limit) };
+  });
+
+  app.get("/housing", async (_request, reply) => {
+    const snap = await getFredSnapshot<HousingBoardPayload>(db, "housing");
+    if (!snap) return reply.code(404).send({ error: "not_available", board: "housing" });
+    return {
+      board: "housing",
+      data_ts: snap.data_ts,
+      as_of: snap.as_of,
+      updated_at: snap.updated_at,
+      series: snap.payload.series,
+      missing: snap.payload.missing,
+    };
+  });
+
+  app.get("/liquidity", async (_request, reply) => {
+    const snap = await getFredSnapshot<LiquidityBoardPayload>(db, "liquidity");
+    if (!snap) return reply.code(404).send({ error: "not_available", board: "liquidity" });
+    return {
+      board: "liquidity",
+      data_ts: snap.data_ts,
+      as_of: snap.as_of,
+      updated_at: snap.updated_at,
+      levels: snap.payload.levels,
+      derived: snap.payload.derived,
+      missing: snap.payload.missing,
+    };
+  });
+
+  app.get("/vix", async (request, reply) => {
+    const query = request.query as { since?: string };
+    if (query.since && !isIsoDate(query.since)) {
+      return reply.code(400).send({ error: "invalid_since" });
+    }
+    const snap = await getFredSnapshot<VixBoardPayload>(db, "vix");
+    if (!snap) return reply.code(404).send({ error: "not_available", board: "vix" });
+    const obs = query.since ? snap.payload.obs.filter((o) => o[0] >= query.since!) : snap.payload.obs;
+    const lastPt = obs.length ? obs[obs.length - 1] : null;
+    return {
+      board: "vix",
+      sid: snap.payload.sid,
+      title: snap.payload.title,
+      unit: snap.payload.unit,
+      src: snap.payload.src,
+      data_ts: snap.data_ts,
+      as_of: snap.as_of,
+      updated_at: snap.updated_at,
+      last: lastPt ? { d: lastPt[0], v: lastPt[1] } : snap.payload.last,
+      n: obs.length,
+      obs,
+    };
   });
 
   app.get("/ops/alerts", async (request) => {
@@ -669,6 +748,47 @@ export function buildServer(db: Db): FastifyInstance {
         return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
       }
     }
+    if (release === "housing" || release === "liquidity" || release === "vix") {
+      if (!config.fredApiKey) {
+        return reply.code(503).send({ error: "fred_key_missing", message: "Set FRED_API_KEY to poll FRED boards." });
+      }
+      try {
+        if (release === "housing") {
+          const result = await pollHousingBoard(db, config, { emitEvents: true });
+          return {
+            release: "housing",
+            status: result.changed ? "captured" : "unchanged",
+            created: result.created,
+            as_of: result.snapshot.as_of,
+            series_count: Object.keys(result.snapshot.payload.series).length,
+            missing: result.snapshot.payload.missing,
+          };
+        }
+        if (release === "liquidity") {
+          const result = await pollLiquidityBoard(db, config, { emitEvents: true });
+          return {
+            release: "liquidity",
+            status: result.changed ? "captured" : "unchanged",
+            created: result.created,
+            as_of: result.snapshot.as_of,
+            series_count: Object.keys(result.snapshot.payload.levels).length,
+            net_last: result.snapshot.payload.derived?.last ?? null,
+            missing: result.snapshot.payload.missing,
+          };
+        }
+        const result = await pollVixBoard(db, config, { emitEvents: true });
+        return {
+          release: "vix",
+          status: result.changed ? "captured" : "unchanged",
+          created: result.created,
+          as_of: result.snapshot.as_of,
+          n: result.snapshot.payload.n,
+          last: result.snapshot.payload.last,
+        };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
     if (!RELEASES[release]) return reply.code(404).send({ error: "unknown_release" });
     if (release === "fomc") {
       const body = (request.body as { date?: string; sep?: boolean } | undefined) ?? {};
@@ -740,9 +860,11 @@ export async function deliverWebhooks(
   if (!hooks.length) return;
   const eventKey = event.release
     ? `${event.release}:${event.period ?? ""}`
-    : event.meeting_date ?? event.speech_id ?? event.cusip ?? event.at;
+    : event.board
+      ? `fred:${event.board}:${event.data_ts ?? ""}`
+      : event.meeting_date ?? event.speech_id ?? event.cusip ?? event.at;
 
-  const matchingHooks = hooks.filter((hook) => matchesWebhookFilter(event, hook.filters));
+  const matchingHooks = hooks.filter((hook) => matchesWebhookFilter(event, hook.filters, hook.format));
   if (!matchingHooks.length) return;
 
   await Promise.all(

@@ -37,7 +37,22 @@ export function sanitizeWebhookFilter(raw: unknown): WebhookFilter {
   return filter;
 }
 
-export function matchesWebhookFilter(event: FeedEvent, filter?: WebhookFilter | null): boolean {
+export function matchesWebhookFilter(
+  event: FeedEvent,
+  filter?: WebhookFilter | null,
+  format?: WebhookFormat,
+): boolean {
+  // Routine FRED board snapshots (housing, liquidity, vix) are JSON API/push notifications by default.
+  // Avoid spamming Discord/Slack/Telegram subscribers unless they explicitly opt into "fred_board".
+  if (
+    event.type === "fred_board" &&
+    format &&
+    format !== "json" &&
+    !filter?.event_types?.includes("fred_board")
+  ) {
+    return false;
+  }
+
   if (!filter) return true;
 
   if (filter.event_types?.length && !filter.event_types.includes(event.type)) {
@@ -47,7 +62,15 @@ export function matchesWebhookFilter(event: FeedEvent, filter?: WebhookFilter | 
   if (filter.releases?.length) {
     const releaseKey =
       event.release ??
-      (event.type === "fomc" ? "fomc" : event.type === "fomc_minutes" ? "fomc_minutes" : event.type === "treasury_auction" ? "treasury_auction" : null);
+      (event.type === "fomc"
+        ? "fomc"
+        : event.type === "fomc_minutes"
+          ? "fomc_minutes"
+          : event.type === "treasury_auction"
+            ? "treasury_auction"
+            : event.type === "fred_board"
+              ? (event.board ?? null)
+              : null);
     if (!releaseKey || !filter.releases.includes(releaseKey)) {
       return false;
     }
@@ -78,6 +101,7 @@ function eventTitle(event: FeedEvent): string {
   if (event.type === "fomc_minutes") return `FOMC Minutes ${event.meeting_date ?? ""}`.trim();
   if (event.type === "speech") return `${event.speech?.speaker ?? "Fed Speech"}: ${event.speech?.title ?? ""}`.trim();
   if (event.type === "treasury_auction") return event.treasury_auction?.headline ?? "US Treasury Auction";
+  if (event.type === "fred_board") return `FRED ${event.board ?? "board"} updated`;
   return `Macro Event (${event.type})`;
 }
 
@@ -121,6 +145,16 @@ function buildDetailLines(event: FeedEvent): Array<{ name: string; value: string
     if (a.high_yield != null) fields.push({ name: "High Yield", value: `${a.high_yield}%` });
     if (a.bid_to_cover != null) fields.push({ name: "Bid-to-Cover", value: `${a.bid_to_cover}x` });
     if (a.indirect_pct != null) fields.push({ name: "Indirects", value: `${a.indirect_pct}%` });
+  } else if (event.type === "fred_board") {
+    if (event.board) fields.push({ name: "Board", value: event.board });
+    if (event.as_of) fields.push({ name: "As Of", value: event.as_of });
+    if (event.summary) {
+      for (const [k, v] of Object.entries(event.summary)) {
+        if (v != null && (typeof v === "string" || typeof v === "number" || typeof v === "boolean")) {
+          fields.push({ name: k, value: String(v) });
+        }
+      }
+    }
   }
   if (event.lag_ms != null) {
     fields.push({ name: "Capture Lag", value: `${(event.lag_ms / 1000).toFixed(2)}s` });
@@ -136,6 +170,7 @@ function accentColor(event: FeedEvent): number {
   }
   if (event.type === "treasury_auction") return 0x8b5cf6; // purple
   if (event.type === "speech") return 0x3b82f6; // blue
+  if (event.type === "fred_board") return 0x06b6d4; // cyan
   if (event.type === "print" && event.print) {
     const surprises = Object.values(event.print.metrics)
       .map((m) => m.surprise)

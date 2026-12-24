@@ -3,6 +3,7 @@ import type { AppConfig } from "./config.js";
 import { createTradingEconomicsProvider } from "./consensus.js";
 import type { Db } from "./db.js";
 import { ZONE, atNewYork } from "./domain.js";
+import { lastH41ReleaseMs } from "./fred-boards.js";
 import {
   backfillAll,
   clearIngestError,
@@ -11,15 +12,18 @@ import {
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
+  pollHousingBoard,
+  pollLiquidityBoard,
   pollMarketRates,
   pollTreasuryAuctions,
+  pollVixBoard,
   prefetchConsensus,
   recordIngestError,
   refreshCalendars,
 } from "./ingest.js";
 import { evaluateOpsAlerts } from "./ops-alerts.js";
 import { processDueWebhookRetries } from "./server.js";
-import { getFomc, getFomcMinutes, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
+import { getFomc, getFomcMinutes, getPrint, listCalendar, listFredSnapshotMeta, type StoredCalendarEntry } from "./store.js";
 
 const PRE_WINDOW_MS = 2_000;
 const BURST_DURATION_MS = 60_000;
@@ -28,6 +32,10 @@ const RECOVERY_DURATION_MS = 6 * 60 * 60_000;
 const FAST_INTERVAL_MS = 3_000;
 const MEDIUM_INTERVAL_MS = 15_000;
 const RECOVERY_INTERVAL_MS = 120_000;
+const FRED_BOARD_INTERVAL_MS = 6 * 60 * 60_000;
+const FRED_BOARD_RETRY_MS = 30 * 60_000;
+const H41_RETRY_WINDOW_MS = 2 * 60 * 60_000;
+const H41_RETRY_INTERVAL_MS = 15 * 60_000;
 
 export interface SchedulerSnapshot {
   running: boolean;
@@ -107,6 +115,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
   const inFlight = state.inFlight;
   const nextPollAt = new Map<string, number>();
   const prefetchedSlots = new Set<string>();
+  let lastLiquidityH41TriggerMs = 0;
 
   const scheduleNext = (delayMs: number) => {
     if (stopped) return;
@@ -133,7 +142,9 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
         await refreshCalendars(db);
         state.calendarDay = day;
         state.lastCalendarRefreshAt = new Date().toISOString();
-        nextPollAt.clear();
+        for (const k of [...nextPollAt.keys()]) {
+          if (!k.startsWith("fred:")) nextPollAt.delete(k);
+        }
         prefetchedSlots.clear();
         clearIngestError("calendar");
       } catch (error) {
@@ -195,6 +206,63 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
         .finally(() => {
           inFlight.delete(ratesKey);
         });
+    }
+
+    // Poll FRED macro boards (housing, liquidity, vix) every 6h + Thu 16:45 ET H.4.1 release trigger
+    if (config.fredApiKey) {
+      const housingKey = "fred:housing";
+      if (!inFlight.has(housingKey) && nowMs >= (nextPollAt.get(housingKey) ?? 0)) {
+        inFlight.add(housingKey);
+        nextPollAt.set(housingKey, nowMs + FRED_BOARD_INTERVAL_MS);
+        void pollHousingBoard(db, config, { emitEvents: true })
+          .catch((error: unknown) => {
+            recordIngestError("housing", error);
+            nextPollAt.set(housingKey, Date.now() + FRED_BOARD_RETRY_MS);
+          })
+          .finally(() => {
+            inFlight.delete(housingKey);
+          });
+      }
+
+      const liqKey = "fred:liquidity";
+      const h41Ms = lastH41ReleaseMs(nowMs);
+      if (nowMs >= h41Ms && lastLiquidityH41TriggerMs < h41Ms) {
+        lastLiquidityH41TriggerMs = nowMs;
+        nextPollAt.set(liqKey, nowMs);
+      }
+      if (!inFlight.has(liqKey) && nowMs >= (nextPollAt.get(liqKey) ?? 0)) {
+        inFlight.add(liqKey);
+        nextPollAt.set(liqKey, nowMs + FRED_BOARD_INTERVAL_MS);
+        void pollLiquidityBoard(db, config, { emitEvents: true })
+          .then((res) => {
+            // If H.4.1 just passed and FRED hasn't published the new week yet, retry every 15m for up to 2h
+            const afterH41 = Date.now() - h41Ms;
+            if (!res.changed && afterH41 >= 0 && afterH41 < H41_RETRY_WINDOW_MS) {
+              nextPollAt.set(liqKey, Date.now() + H41_RETRY_INTERVAL_MS);
+            }
+          })
+          .catch((error: unknown) => {
+            recordIngestError("liquidity", error);
+            nextPollAt.set(liqKey, Date.now() + FRED_BOARD_RETRY_MS);
+          })
+          .finally(() => {
+            inFlight.delete(liqKey);
+          });
+      }
+
+      const vixKey = "fred:vix";
+      if (!inFlight.has(vixKey) && nowMs >= (nextPollAt.get(vixKey) ?? 0)) {
+        inFlight.add(vixKey);
+        nextPollAt.set(vixKey, nowMs + FRED_BOARD_INTERVAL_MS);
+        void pollVixBoard(db, config, { emitEvents: true })
+          .catch((error: unknown) => {
+            recordIngestError("vix", error);
+            nextPollAt.set(vixKey, Date.now() + FRED_BOARD_RETRY_MS);
+          })
+          .finally(() => {
+            inFlight.delete(vixKey);
+          });
+      }
     }
 
     // Drain durable Postgres webhook retry queue every 5 seconds
@@ -293,9 +361,29 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     })
     .finally(() => {
       if (!stopped) {
-        void tick().catch((error: unknown) => {
-          recordIngestError("scheduler", error);
-        });
+        void listFredSnapshotMeta(db)
+          .then((metas) => {
+            const nowMs = Date.now();
+            const h41Ms = lastH41ReleaseMs(nowMs);
+            for (const m of metas) {
+              const updatedMs = Date.parse(m.updated_at);
+              if (!Number.isFinite(updatedMs)) continue;
+              if (nowMs - updatedMs < FRED_BOARD_INTERVAL_MS) {
+                nextPollAt.set(`fred:${m.board}`, updatedMs + FRED_BOARD_INTERVAL_MS);
+              }
+              if (m.board === "liquidity" && updatedMs >= h41Ms) {
+                lastLiquidityH41TriggerMs = updatedMs;
+              }
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (!stopped) {
+              void tick().catch((error: unknown) => {
+                recordIngestError("scheduler", error);
+              });
+            }
+          });
       }
     });
 
