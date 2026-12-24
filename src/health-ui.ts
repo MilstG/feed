@@ -559,6 +559,30 @@ export const HEALTH_DASHBOARD_HTML = `<!doctype html>
         </div>
       </section>
 
+      <section class="panel" aria-label="FRED Macro Boards">
+        <div class="panel-head">
+          <h2 class="panel-title">FRED Macro Boards</h2>
+          <span id="fred-boards-summary" class="muted" style="font-size:11.5px;">Housing · Liquidity · VIXCLS</span>
+        </div>
+        <div class="panel-body flush table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Board</th>
+                <th>Endpoint</th>
+                <th>Data As Of</th>
+                <th>Last Poll</th>
+                <th>Status</th>
+                <th style="text-align:right;">Action</th>
+              </tr>
+            </thead>
+            <tbody id="fred-boards-body">
+              <tr><td colspan="6" class="muted">Loading FRED boards...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="panel" aria-label="Recent Capture Latency">
         <div class="panel-head">
           <h2 class="panel-title">Recent Capture Latency</h2>
@@ -666,13 +690,19 @@ const SOURCE_META = {
   bea: { label: "BEA (PCE, GDP)", note: { configured: "API key set", needs_key: "Set BEA_API_KEY (falls back to FRED)" } },
   census: { label: "Census (Retail Sales)", note: { configured: "API key set", needs_key: "Set CENSUS_API_KEY (falls back to FRED)" } },
   dol: { label: "DOL (Weekly Claims)", note: { live: "Public RSS & XML feed" } },
-  fred: { label: "FRED (Backup & Revisions)", note: { configured: "API key set", needs_key: "Set FRED_API_KEY for backup series" } },
+  fred: { label: "FRED (Prints, Housing, Liquidity, VIX)", note: { configured: "API key set", needs_key: "Set FRED_API_KEY for FRED boards & backups" } },
   fed: { label: "Federal Reserve (FOMC & SEP)", note: { live: "Direct statement & minutes capture" } },
   fed_speeches: { label: "Fed Speeches RSS", note: { live: "Polled every 5 minutes" } },
   ism: { label: "ISM (Manufacturing & Services)", note: { live: "Direct PR Newswire / ISM capture" } },
   nowcast: { label: "Public Nowcasts (Cleveland & Atlanta Fed)", note: { live: "Free consensus fallback" } },
   trading_economics: { label: "Trading Economics (Consensus)", note: { configured: "API key set", off: "Optional — set TRADING_ECONOMICS_API_KEY" } },
 };
+
+const FRED_BOARD_META = [
+  { key: "housing", label: "Housing & Credit", sub: "7 FRED series · 6h cadence", path: "/housing" },
+  { key: "liquidity", label: "Fed H.4.1 Liquidity", sub: "10 FRED series · Thu 16:45 ET + 6h", path: "/liquidity" },
+  { key: "vix", label: "CBOE VIX Close (VIXCLS)", sub: "2019–present daily · 6h cadence", path: "/vix" },
+];
 
 let apiKey = sessionStorage.getItem("macro_api_key") || "";
 let autoRefresh = true;
@@ -833,6 +863,7 @@ function renderHealth(h) {
   }
 
   renderReleases(h);
+  renderFredBoards(h);
   renderSources(h);
   renderScheduler(h);
   renderDatabase(h);
@@ -840,6 +871,39 @@ function renderHealth(h) {
   renderWebhookSummary(h);
 
   $("last-checked").textContent = "checked " + new Date().toTimeString().slice(0, 8);
+}
+
+function renderFredBoards(h) {
+  const boards = h.fred_boards || {};
+  const ready = FRED_BOARD_META.filter((m) => boards[m.key]?.available && !boards[m.key]?.error).length;
+  $("fred-boards-summary").textContent = ready + " / " + FRED_BOARD_META.length + " ready";
+  const pollDisabled = !apiKey ? ' disabled title="Unlock with MACRO_API_KEY to trigger manual poll"' : "";
+
+  $("fred-boards-body").innerHTML = FRED_BOARD_META.map((m) => {
+    const b = boards[m.key] || {};
+    let badgeHtml = '<span class="badge neutral"><span class="dot"></span>Not Polled</span>';
+    if (b.error) {
+      badgeHtml = '<span class="badge err" title="' + esc(b.error) + '"><span class="dot"></span>Error</span>';
+    } else if (b.available) {
+      badgeHtml = '<span class="badge ok"><span class="dot"></span>OK</span>';
+    }
+    return (
+      "<tr>" +
+        "<td><strong>" + esc(m.label) + '</strong> <div class="muted" style="font-size:11px;">' + esc(m.sub) + "</div>" +
+          (b.error ? '<div class="text-err" style="font-size:11px;margin-top:2px;">' + esc(b.error) + "</div>" : "") +
+        "</td>" +
+        '<td class="mono muted">' + esc(m.path) + "</td>" +
+        '<td class="mono muted" title="' + esc(b.as_of || "") + '">' + esc(b.as_of ? fmtAgo(b.as_of) : "—") + "</td>" +
+        '<td class="mono muted" title="' + esc(b.updated_at || "") + '">' + esc(b.updated_at ? fmtAgo(b.updated_at) : "—") + "</td>" +
+        "<td>" + badgeHtml + "</td>" +
+        '<td style="text-align:right;"><button class="small fred-poll-btn" data-board="' + esc(m.key) + '"' + pollDisabled + ">Poll</button></td>" +
+      "</tr>"
+    );
+  }).join("");
+
+  document.querySelectorAll(".fred-poll-btn").forEach((btn) => {
+    btn.onclick = () => triggerPoll(btn.getAttribute("data-board"), btn);
+  });
 }
 
 function renderReleases(h) {
@@ -1146,7 +1210,10 @@ $("unlock-btn").onclick = () => {
     sessionStorage.removeItem("macro_api_key");
     $("unlock-btn").textContent = "Unlock";
   }
-  if (lastHealth) renderReleases(lastHealth);
+  if (lastHealth) {
+    renderReleases(lastHealth);
+    renderFredBoards(lastHealth);
+  }
   void loadWebhookDeliveries();
 };
 $("api-key").addEventListener("keydown", (e) => {
