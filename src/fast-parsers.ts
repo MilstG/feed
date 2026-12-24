@@ -34,9 +34,11 @@ function monthToPeriod(monthName: string, year: string): string | null {
 }
 
 function signedChange(verb: string, rawNum: string): number | null {
-  const n = Number(rawNum.replace(/,/g, ""));
-  if (!Number.isFinite(n)) return null;
   if (/unchanged/i.test(verb)) return 0;
+  const cleaned = rawNum.replace(/,/g, "").trim();
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n)) return null;
   if (/declined|decreased|fell|dropped|edged down|dipped|down/i.test(verb)) return -Math.abs(n);
   return Math.abs(n);
 }
@@ -67,7 +69,7 @@ export function parseBlsNewsRelease(release: string, html: string): Actuals | nu
 
 function parseCpiRelease(text: string): Actuals | null {
   const periodMatch =
-    /Consumer Price Index\s*[–-]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
+    /Consumer Price Index\s*[–—\-\uFFFD]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
       text,
     );
   if (!periodMatch) return null;
@@ -125,7 +127,7 @@ function parseCpiRelease(text: string): Actuals | null {
 
 function parseJobsRelease(text: string): Actuals | null {
   const periodMatch =
-    /Employment Situation\s*[–-]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
+    /Employment Situation\s*[–—\-\uFFFD]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
       text,
     );
   if (!periodMatch) return null;
@@ -134,18 +136,19 @@ function parseJobsRelease(text: string): Actuals | null {
 
   const values: Record<string, number> = {};
 
-  // NFP: "Total nonfarm payroll employment increased by 227,000 in November" or "changed little (+12,000)"
-  const nfpMatch =
-    /Total nonfarm payroll employment\s+(increased|rose|declined|decreased|fell)\s+by\s+([0-9,]+)/i.exec(text) ??
-    /Total nonfarm payroll employment\s+changed little\s*\(([+-]?[0-9,]+)\)/i.exec(text);
-  if (nfpMatch) {
-    if (nfpMatch[2] != null) {
-      const raw = signedChange(nfpMatch[1], nfpMatch[2]);
-      if (raw != null) values.nfp = Math.round(raw / 1000);
-    } else {
-      const raw = Number(nfpMatch[1].replace(/,/g, ""));
-      if (Number.isFinite(raw)) values.nfp = Math.round(raw / 1000);
-    }
+  // NFP: "Total nonfarm payroll employment increased by 227,000 in November"
+  // or "changed little (+12,000)" / "was essentially unchanged in November (-6,000)"
+  const nfpChange = /Total nonfarm payroll employment\s+(increased|rose|declined|decreased|fell)\s+by\s+([0-9,]+)/i.exec(text);
+  const nfpFlat =
+    /Total nonfarm payroll employment\s+(?:was\s+)?(?:essentially\s+unchanged|little\s+changed|changed\s+little|edged\s+(?:up|down))(?:\s+in\s+[A-Za-z]+)?\s*\(([+-]?[0-9,]+)\)/i.exec(
+      text,
+    );
+  if (nfpChange) {
+    const raw = signedChange(nfpChange[1], nfpChange[2]);
+    if (raw != null) values.nfp = Math.round(raw / 1000);
+  } else if (nfpFlat) {
+    const raw = Number(nfpFlat[1].replace(/,/g, ""));
+    if (Number.isFinite(raw)) values.nfp = Math.round(raw / 1000);
   }
 
   // Unemployment rate: "unemployment rate changed little at 4.2 percent" or "rose to 4.2 percent" or "was 4.2 percent"
@@ -158,9 +161,9 @@ function parseJobsRelease(text: string): Actuals | null {
     if (Number.isFinite(u)) values.unemployment = u;
   }
 
-  // Average hourly earnings m/m & y/y
+  // Average hourly earnings m/m & y/y (handles both "$0.08, or 0.2 percent" and "8 cents, or 0.2 percent")
   const aheMm =
-    /average hourly earnings for all employees on private nonfarm payrolls\s+(increased|rose|declined|decreased|fell|edged up|edged down|was unchanged)(?:\s+by\s+\$[0-9.]+,?\s+or\s+([0-9.]+)\s+percent)?/i.exec(
+    /average hourly earnings for all employees on private nonfarm payrolls\s+(increased|rose|declined|decreased|fell|edged up|edged down|was unchanged)(?:\s+by\s+(?:\$[0-9.]+|[0-9.]+\s+cents?),?\s+or\s+([0-9.]+)\s+percent)?/i.exec(
       text,
     );
   if (aheMm) {
@@ -183,7 +186,7 @@ function parseJobsRelease(text: string): Actuals | null {
 
 function parsePpiRelease(text: string): Actuals | null {
   const periodMatch =
-    /Producer Price Indexes?\s*[–-]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
+    /Producer Price Indexes?\s*[–—\-\uFFFD]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
       text,
     );
   if (!periodMatch) return null;
@@ -225,7 +228,7 @@ function parsePpiRelease(text: string): Actuals | null {
 
 function parseJoltsRelease(text: string): Actuals | null {
   const periodMatch =
-    /Job Openings and Labor Turnover\s*[–-]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
+    /Job Openings and Labor Turnover\s*[–—\-\uFFFD]\s*(January|February|March|April|May|June|July|August|September|October|November|December)\s+(20\d{2})/i.exec(
       text,
     );
   if (!periodMatch) return null;
@@ -236,10 +239,15 @@ function parseJoltsRelease(text: string): Actuals | null {
   const openings = /number of job openings\s+(?:was little changed|changed little|increased|decreased|rose|fell|edged up|edged down|stood)\s+(?:at|to)\s+([0-9.]+)\s+million/i.exec(text);
   if (openings) values.openings = Math.round(Number(openings[1]) * 1000);
 
-  const hires = /number of hires\s+(?:was little changed|changed little|increased|decreased|rose|fell|edged up|edged down|stood)\s+(?:at|to)\s+([0-9.]+)\s+million/i.exec(text);
+  const hires =
+    /(?:number of hires|Hires(?:\s+and\s+total\s+separations)?)\s+(?:was little changed|changed little|increased|decreased|rose|fell|edged up|edged down|stood)\s+(?:at|to)\s+([0-9.]+)\s+million/i.exec(
+      text,
+    );
   if (hires) values.hires = Math.round(Number(hires[1]) * 1000);
 
-  const quits = /number of quits\s+(?:was little changed|changed little|increased|decreased|rose|fell|edged up|edged down|stood)\s+(?:at|to)\s+([0-9.]+)\s+million/i.exec(text);
+  const quits =
+    /number of quits\s+(?:was little changed|changed little|increased|decreased|rose|fell|edged up|edged down|stood)\s+(?:at|to)\s+([0-9.]+)\s+million/i.exec(text) ??
+    /\bquits\s*\(([0-9.]+)\s+million\)/i.exec(text);
   if (quits) values.quits = Math.round(Number(quits[1]) * 1000);
 
   if (values.openings == null) return null;
@@ -248,7 +256,7 @@ function parseJoltsRelease(text: string): Actuals | null {
 
 function parseEciRelease(text: string): Actuals | null {
   const periodMatch =
-    /Employment Cost Index\s*[–-]\s*(March|June|September|December)\s+(20\d{2})/i.exec(text);
+    /Employment Cost Index\s*[–—\-\uFFFD]\s*(March|June|September|December)\s+(20\d{2})/i.exec(text);
   if (!periodMatch) return null;
   const qMap: Record<string, string> = { march: "Q1", june: "Q2", september: "Q3", december: "Q4" };
   const q = qMap[periodMatch[1].toLowerCase()];
@@ -269,6 +277,9 @@ function parseEciRelease(text: string): Actuals | null {
   }
   const totalYy =
     /for the 12-month period ending in\s+[A-Za-z]+\s+20\d{2},?\s+compensation costs for civilian workers\s+(increased|rose|declined|decreased)\s+([0-9.]+)\s+percent/i.exec(
+      text,
+    ) ??
+    /Compensation costs for civilian workers\s+(increased|rose|declined|decreased)\s+([0-9.]+)\s+percent,?\s+not seasonally adjusted,?\s+for the 12-month period ending in/i.exec(
       text,
     );
   if (totalYy) {

@@ -78,9 +78,16 @@ export function parseClevelandFedNowcast(html: string): ConsensusPoint[] {
     const pceCol = header.findIndex((c) => c === "pce");
     const corePceCol = header.findIndex((c) => c === "core pce");
 
-    // Detect whether this table is MoM or YoY by checking surrounding context or caption/preceding heading
+    // Detect whether this table is MoM or YoY by checking <caption> inside the table first,
+    // then falling back to preceding heading/context before <table>.
+    const captionMatch = /<caption[^>]*>([\s\S]*?)<\/caption>/i.exec(table);
+    const caption = captionMatch ? cleanCell(captionMatch[1]).toLowerCase() : "";
     const contextBefore = html.slice(Math.max(0, tablePos - 500), tablePos).toLowerCase();
-    const isYoy = /year-over-year|12-month|y\/y|yoy/.test(contextBefore);
+    const labelText = caption || contextBefore;
+    if (/quarterly|annualized/.test(labelText) || header[0] === "quarter") continue;
+    const isYoy = /year-over-year|12-month|y\/y|yoy/.test(labelText);
+    const isMom = /month-over-month|1-month|m\/m|mom/.test(labelText);
+    if (!isYoy && !isMom) continue;
     const suffix = isYoy ? "yy" : "mm";
 
     for (const row of rows.slice(headerIdx + 1)) {
@@ -110,10 +117,12 @@ export function parseClevelandFedNowcast(html: string): ConsensusPoint[] {
  * growth estimate (seasonally adjusted annual rate).
  */
 export function parseAtlantaFedGdpNow(html: string): ConsensusPoint[] {
-  const text = html
+  const altTexts = [...html.matchAll(/\balt="([^"]*)"/gi)].map((m) => m[1]).join(" ");
+  const bodyText = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<[^>]+>/g, " ");
+  const text = `${bodyText} ${altTexts}`
     .replace(/&nbsp;/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -146,8 +155,66 @@ export function parseAtlantaFedGdpNow(html: string): ConsensusPoint[] {
   return [];
 }
 
+/**
+ * Parses NY Fed Staff Nowcast HTML/JSON text for current-quarter GDP growth (SAAR).
+ */
+export function parseNyFedGdpNowcast(html: string): ConsensusPoint[] {
+  const text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Pattern 1: "2026:Q4 ... stands at 2.1%" or "Nowcast for 2026:Q4 is 2.1%"
+  const patterns = [
+    /(20\d{2}):?\s*Q([1-4])[^.]{0,100}?(?:stands at|nowcast(?:\s+is)?|estimate(?:\s+is)?|at)\s*(-?\d+(?:\.\d+)?)\s*(?:%|percent)/i,
+    /(?:Nowcast|GDP growth)[^.]{0,100}?(?:Q([1-4])\s+(20\d{2})|(20\d{2}):?Q([1-4]))[^.]{0,80}?(-?\d+(?:\.\d+)?)\s*(?:%|percent)/i,
+  ];
+
+  const m1 = patterns[0].exec(text);
+  if (m1) {
+    const val = Number(m1[3]);
+    if (Number.isFinite(val)) {
+      return [{ release: "gdp", period: `${m1[1]}-Q${m1[2]}`, metric: "real_qq_saar", consensus: roundTo(val, 1) }];
+    }
+  }
+
+  const m2 = patterns[1].exec(text);
+  if (m2) {
+    const q = m2[1] ?? m2[4];
+    const year = m2[2] ?? m2[3];
+    const val = Number(m2[5]);
+    if (q && year && Number.isFinite(val)) {
+      return [{ release: "gdp", period: `${year}-Q${q}`, metric: "real_qq_saar", consensus: roundTo(val, 1) }];
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Blends multiple nowcast sources for the same (release, period, metric) by averaging them.
+ */
+export function blendNowcastPoints(points: ConsensusPoint[]): ConsensusPoint[] {
+  const grouped = new Map<string, { release: string; period: string; metric: string; values: number[] }>();
+  for (const pt of points) {
+    const key = `${pt.release}:${pt.period}:${pt.metric}`;
+    const entry = grouped.get(key) ?? { release: pt.release, period: pt.period, metric: pt.metric, values: [] };
+    entry.values.push(pt.consensus);
+    grouped.set(key, entry);
+  }
+  return [...grouped.values()].map((entry) => ({
+    release: entry.release,
+    period: entry.period,
+    metric: entry.metric,
+    consensus: roundTo(entry.values.reduce((a, b) => a + b, 0) / entry.values.length, 2),
+  }));
+}
+
 export async function fetchNowcastConsensus(fetchImpl: typeof fetch = fetch): Promise<ConsensusPoint[]> {
-  const [cleveland, atlanta] = await Promise.allSettled([
+  const [cleveland, atlanta, nyfed] = await Promise.allSettled([
     fetchImpl("https://www.clevelandfed.org/indicators-and-data/inflation-nowcasting", {
       headers: { "user-agent": USER_AGENT, accept: "text/html" },
       signal: AbortSignal.timeout(15_000),
@@ -156,10 +223,15 @@ export async function fetchNowcastConsensus(fetchImpl: typeof fetch = fetch): Pr
       headers: { "user-agent": USER_AGENT, accept: "text/html" },
       signal: AbortSignal.timeout(15_000),
     }).then(async (res) => (res.ok ? parseAtlantaFedGdpNow(await res.text()) : [])),
+    fetchImpl("https://www.newyorkfed.org/research/policy/nowcast", {
+      headers: { "user-agent": USER_AGENT, accept: "text/html" },
+      signal: AbortSignal.timeout(15_000),
+    }).then(async (res) => (res.ok ? parseNyFedGdpNowcast(await res.text()) : [])),
   ]);
 
   const points: ConsensusPoint[] = [];
   if (cleveland.status === "fulfilled") points.push(...cleveland.value);
   if (atlanta.status === "fulfilled") points.push(...atlanta.value);
-  return points;
+  if (nyfed.status === "fulfilled") points.push(...nyfed.value);
+  return blendNowcastPoints(points);
 }

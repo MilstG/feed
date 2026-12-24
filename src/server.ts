@@ -3,6 +3,7 @@ import { lookup } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import Fastify, { type FastifyInstance } from "fastify";
+import { buildBriefing } from "./briefing.js";
 import { getConfig, type AppConfig } from "./config.js";
 import { createTradingEconomicsProvider } from "./consensus.js";
 import { DASHBOARD_HTML } from "./dashboard.js";
@@ -10,11 +11,28 @@ import { isIsoDate, isPeriod, isPrintRelease, nyNow, weekBounds, PRINT_RELEASES,
 import type { Db } from "./db.js";
 import { feedEvents, type FeedEvent } from "./events.js";
 import {
+  formatWebhookPayload,
+  isValidWebhookFormat,
+  matchesWebhookFilter,
+  sanitizeWebhookFilter,
+  type WebhookFilter,
+  type WebhookFormat,
+} from "./formatters.js";
+import type { HousingBoardPayload, LiquidityBoardPayload, VixBoardPayload } from "./fred-boards.js";
+import { HEALTH_DASHBOARD_HTML } from "./health-ui.js";
+import { renderCalendarIcs } from "./ical.js";
+import {
   ingestErrors,
   ingestRelease,
+  listIngestErrorDetails,
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
+  pollHousingBoard,
+  pollLiquidityBoard,
+  pollMarketRates,
+  pollTreasuryAuctions,
+  pollVixBoard,
 } from "./ingest.js";
 import { schedulerStatus } from "./scheduler.js";
 import {
@@ -23,14 +41,24 @@ import {
   deleteWebhook,
   getFomc,
   getFomcMinutes,
+  getFredSnapshot,
+  getHealthMetrics,
   getPrint,
   getWebhookDelivery,
   latestFomc,
   latestFomcMinutes,
+  latestMarketRates,
   latestPrints,
   listCalendar,
+  listConsensusForEntries,
+  listDueWebhookDeliveries,
   listFedSpeeches,
+  listFeedEventsSince,
+  listFredSnapshotMeta,
+  listMarketRates,
+  listOpsAlerts,
   listPrints,
+  listTreasuryAuctions,
   listWebhookDeliveries,
   listWebhooks,
   recentLatencyStats,
@@ -38,17 +66,27 @@ import {
   updateWebhookDelivery,
   upsertCalendar,
 } from "./store.js";
+import { RATE_SERIES_META } from "./treasury.js";
 
 const hits = new Map<string, number[]>();
+const serverStartedAt = new Date().toISOString();
+
+export interface HealthIssue {
+  severity: "critical" | "warning" | "info";
+  area: string;
+  message: string;
+  action?: string;
+}
 
 export function buildServer(db: Db): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 16_384 });
+  let sseClients = 0;
 
   app.addHook("onRequest", async (request, reply) => {
     const path = request.url.split("?")[0] ?? "";
-    if (path === "/health" || path === "/dashboard") return;
+    if (path === "/health" || path === "/health/ui" || path === "/status" || path === "/dashboard") return;
     const config = getConfig();
-    if (!config.apiKey) {
+    if (!config.apiKey && !config.adminApiKey) {
       return reply.code(503).send({
         error: "api_locked",
         message: "MACRO_API_KEY is not set. Every data route stays locked until that variable exists.",
@@ -56,43 +94,269 @@ export function buildServer(db: Db): FastifyInstance {
     }
     const header = request.headers["x-api-key"];
     const provided = Array.isArray(header) ? header[0] : header ?? "";
-    if (!keysMatch(provided, config.apiKey)) return reply.code(401).send({ error: "unauthorized" });
-    if (!allow(config.apiKey)) return reply.code(429).send({ error: "rate_limited" });
+    const matchesAdmin = Boolean(config.adminApiKey && keysMatch(provided, config.adminApiKey));
+    const matchesRead = Boolean(config.apiKey && keysMatch(provided, config.apiKey));
+    if (!matchesAdmin && !matchesRead) return reply.code(401).send({ error: "unauthorized" });
+
+    // If MACRO_ADMIN_API_KEY is configured, restrict admin & webhook mutations to the admin key
+    if (config.adminApiKey && !matchesAdmin && isAdminRoute(request.method, path)) {
+      return reply.code(403).send({
+        error: "admin_required",
+        message: "This route requires MACRO_ADMIN_API_KEY.",
+      });
+    }
+
+    if (!allow(provided, config.rateLimitPerMin)) return reply.code(429).send({ error: "rate_limited" });
   });
 
   app.get("/dashboard", async (_request, reply) => {
     return reply.type("text/html; charset=utf-8").send(DASHBOARD_HTML);
   });
 
+  app.get("/status", async (_request, reply) => {
+    return reply.type("text/html; charset=utf-8").send(HEALTH_DASHBOARD_HTML);
+  });
+
+  app.get("/health/ui", async (_request, reply) => {
+    return reply.redirect("/status");
+  });
+
   app.get("/health", async () => {
     const config = getConfig();
+    const checkedAt = new Date().toISOString();
+    const sources = {
+      bls: config.blsApiKey ? ("configured" as const) : ("degraded" as const),
+      bea: flag(config.beaApiKey),
+      census: flag(config.censusApiKey),
+      dol: "live" as const,
+      fred: flag(config.fredApiKey),
+      fed: "live" as const,
+      fed_speeches: "live" as const,
+      ism: "live" as const,
+      nowcast: "live" as const,
+      trading_economics: config.tradingEconomicsApiKey ? ("configured" as const) : ("off" as const),
+    };
+
+    const sched = schedulerStatus();
+    const errorDetails = listIngestErrorDetails();
     const latency = await recentLatencyStats(db, 10).catch(() => []);
+
+    let dbHealth: {
+      ok: boolean;
+      engine: "postgres" | "pglite";
+      ping_ms: number | null;
+      error?: string;
+      counts?: {
+        prints: number;
+        calendar_entries: number;
+        fomc_decisions: number;
+        fomc_minutes: number;
+        fed_speeches: number;
+        webhooks: number;
+      };
+    };
+    let webhooksSummary = {
+      configured: Boolean(config.webhookSecret),
+      subscriptions: 0,
+      delivered_24h: 0,
+      failed_24h: 0,
+      pending: 0,
+    };
+    let releaseRows: Array<{
+      release: string;
+      name: string;
+      agency: string;
+      latest_period: string | null;
+      source: string | null;
+      captured_at: string | null;
+      lag_ms: number | null;
+      error: string | null;
+      is_sniper_active: boolean;
+    }> = [];
+
+    const activeSniperReleases = new Set(sched.active_snipers.map((key) => key.split(":")[0]));
+
+    try {
+      const metrics = await getHealthMetrics(db);
+      dbHealth = {
+        ok: true,
+        engine: config.databaseUrl ? "postgres" : "pglite",
+        ping_ms: metrics.ping_ms,
+        counts: metrics.counts,
+      };
+      webhooksSummary = {
+        configured: Boolean(config.webhookSecret),
+        ...metrics.webhooks,
+      };
+      releaseRows = metrics.releases.map((row) => ({
+        ...row,
+        name: RELEASES[row.release]?.name ?? row.release,
+        agency: RELEASES[row.release]?.agency ?? "",
+        error: ingestErrors.get(row.release) ?? null,
+        is_sniper_active: activeSniperReleases.has(row.release),
+      }));
+    } catch (error) {
+      dbHealth = {
+        ok: false,
+        engine: config.databaseUrl ? "postgres" : "pglite",
+        ping_ms: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+      releaseRows = Object.entries(RELEASES).map(([id, def]) => ({
+        release: id,
+        name: def.name,
+        agency: def.agency,
+        latest_period: null,
+        source: null,
+        captured_at: null,
+        lag_ms: null,
+        error: ingestErrors.get(id) ?? null,
+        is_sniper_active: activeSniperReleases.has(id),
+      }));
+    }
+
+    const issues: HealthIssue[] = [];
+    if (!dbHealth.ok) {
+      issues.push({
+        severity: "critical",
+        area: "database",
+        message: `Database ping failed: ${dbHealth.error ?? "unknown error"}`,
+        action: "Verify DATABASE_URL and Postgres service availability.",
+      });
+    }
+    if (config.apiKey === "") {
+      issues.push({
+        severity: "warning",
+        area: "auth",
+        message: "MACRO_API_KEY is not set; all data endpoints return 503.",
+        action: "Set MACRO_API_KEY in environment variables to unlock the API.",
+      });
+    }
+    for (const err of errorDetails) {
+      issues.push({
+        severity: "warning",
+        area: err.key,
+        message: err.message,
+        action: `Check upstream connectivity or trigger a manual poll for ${err.key}.`,
+      });
+    }
+    if (webhooksSummary.failed_24h > 0) {
+      issues.push({
+        severity: "warning",
+        area: "webhooks",
+        message: `${webhooksSummary.failed_24h} failed webhook deliver${webhooksSummary.failed_24h === 1 ? "y" : "ies"} in the last 24h.`,
+        action: "Inspect the Webhook Delivery Log below and replay failed deliveries.",
+      });
+    }
+    if (sched.running && sched.last_tick_at) {
+      const tickAgeMs = Date.now() - Date.parse(sched.last_tick_at);
+      if (Number.isFinite(tickAgeMs) && tickAgeMs > 120_000) {
+        issues.push({
+          severity: "warning",
+          area: "scheduler",
+          message: `Scheduler last ticked ${Math.round(tickAgeMs / 1000)}s ago.`,
+          action: "Check server logs for stalled jobs or unhandled errors.",
+        });
+      }
+    }
+    const missingKeys = [
+      !config.blsApiKey ? "BLS_API_KEY" : null,
+      !config.beaApiKey ? "BEA_API_KEY" : null,
+      !config.censusApiKey ? "CENSUS_API_KEY" : null,
+      !config.fredApiKey ? "FRED_API_KEY" : null,
+    ].filter(Boolean) as string[];
+    if (missingKeys.length > 0) {
+      issues.push({
+        severity: "info",
+        area: "sources",
+        message: `Optional/agency API keys not configured: ${missingKeys.join(", ")}.`,
+        action: "Add missing keys to enable primary agency feeds and higher rate limits.",
+      });
+    }
+
+    const activeOpsAlerts = await listOpsAlerts(db, { activeOnly: true, limit: 20 }).catch(() => []);
+    for (const alert of activeOpsAlerts) {
+      issues.push({
+        severity: alert.severity,
+        area: alert.area,
+        message: alert.message,
+      });
+    }
+
+    const fredMetaRows = await listFredSnapshotMeta(db).catch(() => []);
+    const fredMetaByBoard = new Map(fredMetaRows.map((row) => [row.board, row]));
+    const fredBoards = Object.fromEntries(
+      (["housing", "liquidity", "vix"] as const).map((board) => {
+        const meta = fredMetaByBoard.get(board);
+        return [
+          board,
+          {
+            available: Boolean(meta),
+            data_ts: meta?.data_ts ?? null,
+            as_of: meta?.as_of ?? null,
+            updated_at: meta?.updated_at ?? null,
+            error: ingestErrors.get(board) ?? null,
+          },
+        ];
+      }),
+    );
+
+    const hasCritical = issues.some((i) => i.severity === "critical");
+    const hasWarning = issues.some((i) => i.severity === "warning");
+    const status: "healthy" | "degraded" | "unhealthy" = hasCritical ? "unhealthy" : hasWarning ? "degraded" : "healthy";
+
+    const mem = process.memoryUsage();
     return {
-      ok: true,
-      locked: config.apiKey === "",
-      sources: {
-        bls: config.blsApiKey ? "configured" : "degraded",
-        bea: flag(config.beaApiKey),
-        census: flag(config.censusApiKey),
-        dol: "live",
-        fred: flag(config.fredApiKey),
-        fed: "live",
-        fed_speeches: "live",
-        ism: "live",
-        nowcast: "live",
-        trading_economics: config.tradingEconomicsApiKey ? "configured" : "off",
+      ok: dbHealth.ok,
+      status,
+      checked_at: checkedAt,
+      started_at: serverStartedAt,
+      uptime_seconds: Math.floor(process.uptime()),
+      locked: config.apiKey === "" && config.adminApiKey === "",
+      scoped_admin_key: Boolean(config.adminApiKey),
+      issues,
+      ops_alerts_active: activeOpsAlerts.length,
+      database: dbHealth,
+      runtime: {
+        node_version: process.version,
+        sse_clients: sseClients,
+        memory_mb: {
+          rss: Math.round(mem.rss / 1_048_576),
+          heap_used: Math.round(mem.heapUsed / 1_048_576),
+          heap_total: Math.round(mem.heapTotal / 1_048_576),
+        },
       },
-      scheduler: schedulerStatus(),
+      sources: {
+        ...sources,
+        treasury: "live" as const,
+        nyfed_nowcast: "live" as const,
+      },
+      scheduler: {
+        ...sched,
+        poll_config: {
+          burst_interval_ms: config.burstIntervalMs,
+          poll_window_minutes: config.pollWindowMinutes,
+        },
+      },
+      releases: releaseRows,
+      fred_boards: fredBoards,
+      webhooks: webhooksSummary,
       latency,
       ingest_errors: Object.fromEntries(ingestErrors),
+      ingest_error_details: errorDetails,
     };
   });
 
   app.get("/", async () => ({
     name: "US macro feed",
     endpoints: [
+      "GET /status",
+      "GET /health",
       "GET /dashboard",
       "GET /calendar?from=&to=",
+      "GET /calendar.ics?from=&to=",
+      "GET /briefing/today",
+      "GET /briefing/week",
       "GET /prints/latest",
       "GET /prints/:release?limit=",
       "GET /prints/:release/:period",
@@ -101,7 +365,14 @@ export function buildServer(db: Db): FastifyInstance {
       "GET /fomc/minutes/latest",
       "GET /fomc/minutes/:date",
       "GET /fed/speeches?limit=",
-      "GET /stream",
+      "GET /treasury/auctions?term=&limit=",
+      "GET /rates/latest",
+      "GET /rates/:series?limit=",
+      "GET /housing",
+      "GET /liquidity",
+      "GET /vix?since=",
+      "GET /ops/alerts?active=&limit=",
+      "GET /stream?releases=&types=&since_id=",
       "POST /webhooks",
       "GET /webhooks",
       "DELETE /webhooks/:id",
@@ -130,6 +401,104 @@ export function buildServer(db: Db): FastifyInstance {
       return reply.code(400).send({ error: "range_too_large" });
     }
     return { from, to, timezone: "America/New_York", entries: await listCalendar(db, from, to) };
+  });
+
+  app.get("/calendar.ics", async (request, reply) => {
+    const query = request.query as { from?: string; to?: string };
+    const today = nyNow();
+    const from = query.from || today.toISODate()!;
+    const to = query.to || today.plus({ days: 90 }).toISODate()!;
+    if (!isIsoDate(from) || !isIsoDate(to) || from > to) return reply.code(400).send({ error: "invalid_range" });
+    if (Date.parse(to) - Date.parse(from) > 1000 * 60 * 60 * 24 * 400) {
+      return reply.code(400).send({ error: "range_too_large" });
+    }
+    const entries = await listCalendar(db, from, to);
+    const consensusMap = await listConsensusForEntries(db, entries);
+    const ics = renderCalendarIcs(entries, consensusMap);
+    return reply
+      .header("content-disposition", 'inline; filename="us-macro-calendar.ics"')
+      .type("text/calendar; charset=utf-8")
+      .send(ics);
+  });
+
+  app.get("/briefing/today", async () => buildBriefing(db, "today"));
+
+  app.get("/briefing/week", async () => buildBriefing(db, "week"));
+
+  app.get("/treasury/auctions", async (request) => {
+    const query = request.query as { term?: string; limit?: string };
+    const limit = clampLimit(query.limit);
+    return { auctions: await listTreasuryAuctions(db, { term: query.term, limit }) };
+  });
+
+  app.get("/rates/latest", async () => ({
+    series: RATE_SERIES_META,
+    rates: await latestMarketRates(db),
+  }));
+
+  app.get("/rates/:series", async (request, reply) => {
+    const { series } = request.params as { series: string };
+    if (!RATE_SERIES_META[series]) return reply.code(404).send({ error: "unknown_series" });
+    const limit = clampLimit((request.query as { limit?: string }).limit);
+    return { series, meta: RATE_SERIES_META[series], observations: await listMarketRates(db, series, limit) };
+  });
+
+  app.get("/housing", async (_request, reply) => {
+    const snap = await getFredSnapshot<HousingBoardPayload>(db, "housing");
+    if (!snap) return reply.code(404).send({ error: "not_available", board: "housing" });
+    return {
+      board: "housing",
+      data_ts: snap.data_ts,
+      as_of: snap.as_of,
+      updated_at: snap.updated_at,
+      series: snap.payload.series,
+      missing: snap.payload.missing,
+    };
+  });
+
+  app.get("/liquidity", async (_request, reply) => {
+    const snap = await getFredSnapshot<LiquidityBoardPayload>(db, "liquidity");
+    if (!snap) return reply.code(404).send({ error: "not_available", board: "liquidity" });
+    return {
+      board: "liquidity",
+      data_ts: snap.data_ts,
+      as_of: snap.as_of,
+      updated_at: snap.updated_at,
+      levels: snap.payload.levels,
+      derived: snap.payload.derived,
+      missing: snap.payload.missing,
+    };
+  });
+
+  app.get("/vix", async (request, reply) => {
+    const query = request.query as { since?: string };
+    if (query.since && !isIsoDate(query.since)) {
+      return reply.code(400).send({ error: "invalid_since" });
+    }
+    const snap = await getFredSnapshot<VixBoardPayload>(db, "vix");
+    if (!snap) return reply.code(404).send({ error: "not_available", board: "vix" });
+    const obs = query.since ? snap.payload.obs.filter((o) => o[0] >= query.since!) : snap.payload.obs;
+    const lastPt = obs.length ? obs[obs.length - 1] : null;
+    return {
+      board: "vix",
+      sid: snap.payload.sid,
+      title: snap.payload.title,
+      unit: snap.payload.unit,
+      src: snap.payload.src,
+      data_ts: snap.data_ts,
+      as_of: snap.as_of,
+      updated_at: snap.updated_at,
+      last: lastPt ? { d: lastPt[0], v: lastPt[1] } : snap.payload.last,
+      n: obs.length,
+      obs,
+    };
+  });
+
+  app.get("/ops/alerts", async (request) => {
+    const query = request.query as { active?: string; limit?: string };
+    const activeOnly = query.active === "true" || query.active === "1";
+    const limit = clampLimit(query.limit);
+    return { alerts: await listOpsAlerts(db, { activeOnly, limit }) };
   });
 
   app.get("/prints/latest", async () => ({ prints: await latestPrints(db) }));
@@ -183,21 +552,53 @@ export function buildServer(db: Db): FastifyInstance {
   });
 
   app.get("/stream", async (request, reply) => {
+    const query = request.query as { releases?: string; types?: string; since_id?: string };
+    const filter: WebhookFilter = {};
+    if (query.releases) {
+      filter.releases = query.releases.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+    if (query.types) {
+      filter.event_types = query.types.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+    const lastIdHeader = request.headers["last-event-id"];
+    const rawSince = (Array.isArray(lastIdHeader) ? lastIdHeader[0] : lastIdHeader) ?? query.since_id;
+    const sinceSeq = rawSince && /^\d+$/.test(rawSince.trim()) ? Number(rawSince.trim()) : null;
+
     reply.hijack();
     reply.raw.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
       connection: "keep-alive",
     });
+    sseClients += 1;
     reply.raw.write(": open\n\n");
-    const send = (event: FeedEvent) => {
-      reply.raw.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+
+    let lastSentSeq = sinceSeq ?? 0;
+    const writeEvent = (event: FeedEvent) => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
+      if (!matchesWebhookFilter(event, filter)) return;
+      if (event.seq != null && event.seq <= lastSentSeq) return;
+      if (event.seq != null) lastSentSeq = event.seq;
+      const idLine = event.id ?? (event.seq != null ? String(event.seq) : null);
+      const frame = `${idLine ? `id: ${idLine}\n` : ""}event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+      reply.raw.write(frame);
     };
-    feedEvents.on("event", send);
-    const heartbeat = setInterval(() => reply.raw.write(": heartbeat\n\n"), 15_000);
+
+    if (sinceSeq != null) {
+      const missed = await listFeedEventsSince(db, sinceSeq, 100).catch(() => []);
+      for (const evt of missed) writeEvent(evt);
+    }
+
+    feedEvents.on("event", writeEvent);
+    const heartbeat = setInterval(() => {
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.write(": heartbeat\n\n");
+      }
+    }, 15_000);
     request.raw.on("close", () => {
+      sseClients = Math.max(0, sseClients - 1);
       clearInterval(heartbeat);
-      feedEvents.off("event", send);
+      feedEvents.off("event", writeEvent);
     });
   });
 
@@ -206,21 +607,34 @@ export function buildServer(db: Db): FastifyInstance {
     if (!config.webhookSecret) {
       return reply.code(503).send({ error: "webhook_secret_missing", message: "Set MACRO_WEBHOOK_SECRET." });
     }
-    const url = (request.body as { url?: string } | undefined)?.url ?? "";
+    const body = (request.body as {
+      url?: string;
+      format?: string;
+      filters?: unknown;
+      metadata?: Record<string, unknown>;
+    } | undefined) ?? {};
+    const url = body.url ?? "";
     try {
       await assertPublicHttps(url);
     } catch (error) {
       return reply.code(400).send({ error: "invalid_url", message: error instanceof Error ? error.message : "invalid url" });
     }
+    const format: WebhookFormat = body.format === undefined ? "json" : isValidWebhookFormat(body.format) ? body.format : ("invalid" as WebhookFormat);
+    if (!isValidWebhookFormat(format)) {
+      return reply.code(400).send({ error: "invalid_format", message: "format must be json, discord, slack, or telegram" });
+    }
+    const filters = sanitizeWebhookFilter(body.filters);
+    const metadata = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};
+
     const existing = await listWebhooks(db);
     if (existing.length >= 20) return reply.code(409).send({ error: "webhook_limit" });
     const id = randomUUID();
     try {
-      await addWebhook(db, id, url);
+      await addWebhook(db, id, url, { format, filters, metadata });
     } catch {
       return reply.code(409).send({ error: "duplicate_url" });
     }
-    return reply.code(201).send({ id, url });
+    return reply.code(201).send({ id, url, format, filters, metadata });
   });
 
   app.get("/webhooks", async () => ({ webhooks: await listWebhooks(db) }));
@@ -240,7 +654,7 @@ export function buildServer(db: Db): FastifyInstance {
     const { id } = request.params as { id: string };
     const existing = await getWebhookDelivery(db, id);
     if (!existing) return reply.code(404).send({ error: "not_found" });
-    const body = JSON.stringify(existing.payload);
+    const body = typeof existing.payload === "string" ? existing.payload : JSON.stringify(existing.payload);
     const signature = signatureFor(config.webhookSecret, body);
     await attemptDelivery(db, existing.id, existing.url, body, signature, {
       startingAttempts: existing.attempts,
@@ -309,6 +723,7 @@ export function buildServer(db: Db): FastifyInstance {
 
   app.post("/admin/poll/:release", async (request, reply) => {
     const { release } = request.params as { release: string };
+    const config = getConfig();
     if (release === "speeches") {
       try {
         const result = await pollFedSpeeches(db, true);
@@ -317,8 +732,64 @@ export function buildServer(db: Db): FastifyInstance {
         return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
       }
     }
+    if (release === "treasury") {
+      try {
+        const result = await pollTreasuryAuctions(db, true);
+        return { release: "treasury", total: result.total, created: result.created.length, auctions: result.created };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (release === "rates") {
+      try {
+        const result = await pollMarketRates(db, config);
+        return { release: "rates", updated: result.count };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (release === "housing" || release === "liquidity" || release === "vix") {
+      if (!config.fredApiKey) {
+        return reply.code(503).send({ error: "fred_key_missing", message: "Set FRED_API_KEY to poll FRED boards." });
+      }
+      try {
+        if (release === "housing") {
+          const result = await pollHousingBoard(db, config, { emitEvents: true });
+          return {
+            release: "housing",
+            status: result.changed ? "captured" : "unchanged",
+            created: result.created,
+            as_of: result.snapshot.as_of,
+            series_count: Object.keys(result.snapshot.payload.series).length,
+            missing: result.snapshot.payload.missing,
+          };
+        }
+        if (release === "liquidity") {
+          const result = await pollLiquidityBoard(db, config, { emitEvents: true });
+          return {
+            release: "liquidity",
+            status: result.changed ? "captured" : "unchanged",
+            created: result.created,
+            as_of: result.snapshot.as_of,
+            series_count: Object.keys(result.snapshot.payload.levels).length,
+            net_last: result.snapshot.payload.derived?.last ?? null,
+            missing: result.snapshot.payload.missing,
+          };
+        }
+        const result = await pollVixBoard(db, config, { emitEvents: true });
+        return {
+          release: "vix",
+          status: result.changed ? "captured" : "unchanged",
+          created: result.created,
+          as_of: result.snapshot.as_of,
+          n: result.snapshot.payload.n,
+          last: result.snapshot.payload.last,
+        };
+      } catch (error) {
+        return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
+      }
+    }
     if (!RELEASES[release]) return reply.code(404).send({ error: "unknown_release" });
-    const config = getConfig();
     if (release === "fomc") {
       const body = (request.body as { date?: string; sep?: boolean } | undefined) ?? {};
       const date = body.date && isIsoDate(body.date) ? body.date : nyNow().toISODate()!;
@@ -368,9 +839,15 @@ export interface WebhookDeliveryOptions {
   startingAttempts?: number;
   fetchImpl?: typeof fetch;
   skipPublicCheck?: boolean;
+  /**
+   * When true, retryable failures persist `next_retry_at` in Postgres and return immediately
+   * so `processDueWebhookRetries()` can complete retries durably across restarts.
+   */
+  durable?: boolean;
 }
 
 const DEFAULT_WEBHOOK_RETRY_DELAYS = [1_000, 4_000, 15_000];
+const DURABLE_BACKOFF_MS = [5_000, 20_000, 60_000, 180_000];
 
 export async function deliverWebhooks(
   db: Db,
@@ -381,26 +858,112 @@ export async function deliverWebhooks(
   if (!secret) return;
   const hooks = await listWebhooks(db);
   if (!hooks.length) return;
-  const body = JSON.stringify(event);
-  const signature = signatureFor(secret, body);
   const eventKey = event.release
     ? `${event.release}:${event.period ?? ""}`
-    : event.meeting_date ?? event.speech_id ?? event.at;
+    : event.board
+      ? `fred:${event.board}:${event.data_ts ?? ""}`
+      : event.meeting_date ?? event.speech_id ?? event.cusip ?? event.at;
+
+  const matchingHooks = hooks.filter((hook) => matchesWebhookFilter(event, hook.filters, hook.format));
+  if (!matchingHooks.length) return;
 
   await Promise.all(
-    hooks.map(async (hook) => {
+    matchingHooks.map(async (hook) => {
       const deliveryId = randomUUID();
+      const body = formatWebhookPayload(event, hook.format, hook.metadata);
+      const signature = signatureFor(secret, body);
+      const storedPayload = hook.format === "json" ? event : JSON.parse(body);
       await createWebhookDelivery(db, {
         id: deliveryId,
         webhook_id: hook.id,
         url: hook.url,
+        format: hook.format,
         event_type: event.type,
         event_key: eventKey,
-        payload: event,
+        payload: storedPayload,
       });
-      await attemptDelivery(db, deliveryId, hook.url, body, signature, options);
+      if (options?.durable) {
+        await attemptDurableOnce(db, deliveryId, hook.url, body, signature, 0, options);
+      } else {
+        await attemptDelivery(db, deliveryId, hook.url, body, signature, options);
+      }
     }),
   );
+}
+
+/**
+ * Drains durable Postgres-scheduled webhook retries whose `next_retry_at <= now()`.
+ */
+export async function processDueWebhookRetries(
+  db: Db,
+  secret: string,
+  options?: Pick<WebhookDeliveryOptions, "fetchImpl" | "skipPublicCheck" | "retryDelaysMs">,
+): Promise<number> {
+  if (!secret) return 0;
+  const due = await listDueWebhookDeliveries(db, 25);
+  let processed = 0;
+  for (const delivery of due) {
+    const body = typeof delivery.payload === "string" ? delivery.payload : JSON.stringify(delivery.payload);
+    const signature = signatureFor(secret, body);
+    await attemptDurableOnce(db, delivery.id, delivery.url, body, signature, delivery.attempts, options);
+    processed += 1;
+  }
+  return processed;
+}
+
+async function attemptDurableOnce(
+  db: Db,
+  deliveryId: string,
+  url: string,
+  body: string,
+  signature: string,
+  startingAttempts: number,
+  options?: Pick<WebhookDeliveryOptions, "fetchImpl" | "skipPublicCheck" | "retryDelaysMs">,
+): Promise<void> {
+  const backoff = options?.retryDelaysMs ?? DURABLE_BACKOFF_MS;
+  const attempts = startingAttempts + 1;
+  let lastStatus: number | null = null;
+  let lastError: string | null = null;
+  let retryable = true;
+
+  try {
+    const status = await postSigned(url, body, signature, options?.fetchImpl ?? fetch, options?.skipPublicCheck === true);
+    lastStatus = status;
+    if (status >= 200 && status < 300) {
+      await updateWebhookDelivery(db, deliveryId, {
+        status: "delivered",
+        attempts,
+        http_status: status,
+        last_error: null,
+        delivered_at: new Date().toISOString(),
+        next_retry_at: null,
+      });
+      return;
+    }
+    lastError = `HTTP ${status}`;
+    retryable = status === 408 || status === 429 || status >= 500;
+  } catch (error) {
+    lastError = error instanceof Error ? error.message : String(error);
+  }
+
+  const nextDelay = retryable && attempts <= backoff.length ? backoff[attempts - 1] : null;
+  if (nextDelay != null) {
+    await updateWebhookDelivery(db, deliveryId, {
+      status: "pending",
+      attempts,
+      http_status: lastStatus,
+      last_error: lastError,
+      next_retry_at: new Date(Date.now() + nextDelay).toISOString(),
+    });
+  } else {
+    await updateWebhookDelivery(db, deliveryId, {
+      status: "failed",
+      attempts,
+      http_status: lastStatus,
+      last_error: lastError ?? "delivery_failed",
+      next_retry_at: null,
+    });
+  }
 }
 
 async function attemptDelivery(
@@ -428,6 +991,7 @@ async function attemptDelivery(
           http_status: status,
           last_error: null,
           delivered_at: new Date().toISOString(),
+          next_retry_at: null,
         });
         return;
       }
@@ -443,6 +1007,7 @@ async function attemptDelivery(
       attempts,
       http_status: lastStatus,
       last_error: lastError,
+      next_retry_at: i < delays.length ? new Date(Date.now() + delays[i]).toISOString() : null,
     });
 
     if (i < delays.length) {
@@ -455,6 +1020,7 @@ async function attemptDelivery(
     attempts,
     http_status: lastStatus,
     last_error: lastError ?? "delivery_failed",
+    next_retry_at: null,
   });
 }
 
@@ -520,6 +1086,14 @@ function isPrivateAddress(ip: string): boolean {
   return false;
 }
 
+function isAdminRoute(method: string, path: string): boolean {
+  if (path.startsWith("/admin/")) return true;
+  if (method === "POST" && path === "/webhooks") return true;
+  if (method === "DELETE" && path.startsWith("/webhooks/")) return true;
+  if (method === "POST" && /^\/webhooks\/deliveries\/[^/]+\/replay$/.test(path)) return true;
+  return false;
+}
+
 function keysMatch(provided: string, expected: string): boolean {
   const left = Buffer.from(provided);
   const right = Buffer.from(expected);
@@ -530,10 +1104,10 @@ function keysMatch(provided: string, expected: string): boolean {
   return timingSafeEqual(left, right);
 }
 
-function allow(key: string): boolean {
+function allow(key: string, limitPerMin = 180): boolean {
   const now = Date.now();
   const recent = (hits.get(key) ?? []).filter((stamp) => now - stamp < 60_000);
-  if (recent.length >= 180) {
+  if (recent.length >= limitPerMin) {
     hits.set(key, recent);
     return false;
   }

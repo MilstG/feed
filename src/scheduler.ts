@@ -3,18 +3,28 @@ import type { AppConfig } from "./config.js";
 import { createTradingEconomicsProvider } from "./consensus.js";
 import type { Db } from "./db.js";
 import { ZONE, atNewYork } from "./domain.js";
+import { lastH41ReleaseMs } from "./fred-boards.js";
 import {
   backfillAll,
+  clearIngestError,
   clearReconcileTimers,
   ingestErrors,
   ingestRelease,
   pollFedSpeeches,
   pollFomcMeeting,
   pollFomcMinutesMeeting,
+  pollHousingBoard,
+  pollLiquidityBoard,
+  pollMarketRates,
+  pollTreasuryAuctions,
+  pollVixBoard,
   prefetchConsensus,
+  recordIngestError,
   refreshCalendars,
 } from "./ingest.js";
-import { getFomc, getFomcMinutes, getPrint, listCalendar, type StoredCalendarEntry } from "./store.js";
+import { evaluateOpsAlerts } from "./ops-alerts.js";
+import { processDueWebhookRetries } from "./server.js";
+import { getFomc, getFomcMinutes, getPrint, listCalendar, listFredSnapshotMeta, type StoredCalendarEntry } from "./store.js";
 
 const PRE_WINDOW_MS = 2_000;
 const BURST_DURATION_MS = 60_000;
@@ -23,24 +33,52 @@ const RECOVERY_DURATION_MS = 6 * 60 * 60_000;
 const FAST_INTERVAL_MS = 3_000;
 const MEDIUM_INTERVAL_MS = 15_000;
 const RECOVERY_INTERVAL_MS = 120_000;
+const FRED_BOARD_INTERVAL_MS = 6 * 60 * 60_000;
+const FRED_BOARD_RETRY_MS = 30 * 60_000;
+const H41_RETRY_WINDOW_MS = 2 * 60 * 60_000;
+const H41_RETRY_INTERVAL_MS = 15 * 60_000;
 
 export interface SchedulerSnapshot {
+  running: boolean;
   calendar_day: string;
   active_snipers: string[];
+  in_flight: string[];
+  today_releases_count: number;
+  last_tick_at: string | null;
+  last_calendar_refresh_at: string | null;
   last_consensus_prefetch: string | null;
+  last_speeches_poll_at: string | null;
+  backfill_status: "idle" | "running" | "done" | "error";
+  backfill_completed_at: string | null;
 }
 
 const state = {
+  running: false,
   calendarDay: "",
   activeSnipers: new Set<string>(),
+  inFlight: new Set<string>(),
+  todayReleasesCount: 0,
+  lastTickAt: null as string | null,
+  lastCalendarRefreshAt: null as string | null,
   lastConsensusPrefetch: null as string | null,
+  lastSpeechesPollAt: null as string | null,
+  backfillStatus: "idle" as "idle" | "running" | "done" | "error",
+  backfillCompletedAt: null as string | null,
 };
 
 export function schedulerStatus(): SchedulerSnapshot {
   return {
+    running: state.running,
     calendar_day: state.calendarDay,
     active_snipers: [...state.activeSnipers],
+    in_flight: [...state.inFlight],
+    today_releases_count: state.todayReleasesCount,
+    last_tick_at: state.lastTickAt,
+    last_calendar_refresh_at: state.lastCalendarRefreshAt,
     last_consensus_prefetch: state.lastConsensusPrefetch,
+    last_speeches_poll_at: state.lastSpeechesPollAt,
+    backfill_status: state.backfillStatus,
+    backfill_completed_at: state.backfillCompletedAt,
   };
 }
 
@@ -73,16 +111,19 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
   let calendarRefreshing = false;
   let todayEntries: StoredCalendarEntry[] = [];
 
-  const inFlight = new Set<string>();
+  state.running = true;
+  state.inFlight.clear();
+  const inFlight = state.inFlight;
   const nextPollAt = new Map<string, number>();
   const prefetchedSlots = new Set<string>();
+  let lastLiquidityH41TriggerMs = 0;
 
   const scheduleNext = (delayMs: number) => {
     if (stopped) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       void tick().catch((error: unknown) => {
-        ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
+        recordIngestError("scheduler", error);
       });
     }, Math.max(250, delayMs));
     timer.unref?.();
@@ -93,6 +134,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     const now = DateTime.now().setZone(ZONE);
     const nowMs = now.toMillis();
     const day = now.toISODate() ?? "";
+    state.lastTickAt = new Date().toISOString();
 
     // Daily calendar refresh in America/New_York
     if (day && day !== state.calendarDay && !calendarRefreshing) {
@@ -100,11 +142,14 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       try {
         await refreshCalendars(db);
         state.calendarDay = day;
-        nextPollAt.clear();
+        state.lastCalendarRefreshAt = new Date().toISOString();
+        for (const k of [...nextPollAt.keys()]) {
+          if (!k.startsWith("fred:")) nextPollAt.delete(k);
+        }
         prefetchedSlots.clear();
-        ingestErrors.delete("calendar");
+        clearIngestError("calendar");
       } catch (error) {
-        ingestErrors.set("calendar", error instanceof Error ? error.message : String(error));
+        recordIngestError("calendar", error);
       } finally {
         calendarRefreshing = false;
       }
@@ -112,6 +157,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
 
     if (day) {
       todayEntries = await listCalendar(db, day, day).catch(() => todayEntries);
+      state.todayReleasesCount = todayEntries.length;
     }
 
     let earliestNextTick = 30_000;
@@ -124,11 +170,123 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       inFlight.add(speechKey);
       nextPollAt.set(speechKey, nowMs + 5 * 60_000);
       void pollFedSpeeches(db, true)
+        .then(() => {
+          state.lastSpeechesPollAt = new Date().toISOString();
+        })
         .catch((error: unknown) => {
-          ingestErrors.set("speeches", error instanceof Error ? error.message : String(error));
+          recordIngestError("speeches", error);
         })
         .finally(() => {
           inFlight.delete(speechKey);
+        });
+    }
+
+    // Poll US Treasury auctions every 15 minutes
+    const treasuryKey = "treasury:auctions";
+    if (!inFlight.has(treasuryKey) && nowMs >= (nextPollAt.get(treasuryKey) ?? 0)) {
+      inFlight.add(treasuryKey);
+      nextPollAt.set(treasuryKey, nowMs + 15 * 60_000);
+      void pollTreasuryAuctions(db, true)
+        .catch((error: unknown) => {
+          recordIngestError("treasury", error);
+        })
+        .finally(() => {
+          inFlight.delete(treasuryKey);
+        });
+    }
+
+    // Poll daily Treasury yield curve & breakevens every 30 minutes
+    const ratesKey = "treasury:rates";
+    if (!inFlight.has(ratesKey) && nowMs >= (nextPollAt.get(ratesKey) ?? 0)) {
+      inFlight.add(ratesKey);
+      nextPollAt.set(ratesKey, nowMs + 30 * 60_000);
+      void pollMarketRates(db, config)
+        .catch((error: unknown) => {
+          recordIngestError("rates", error);
+        })
+        .finally(() => {
+          inFlight.delete(ratesKey);
+        });
+    }
+
+    // Poll FRED macro boards (housing, liquidity, vix) every 6h + Thu 16:45 ET H.4.1 release trigger
+    if (config.fredApiKey) {
+      const housingKey = "fred:housing";
+      if (!inFlight.has(housingKey) && nowMs >= (nextPollAt.get(housingKey) ?? 0)) {
+        inFlight.add(housingKey);
+        nextPollAt.set(housingKey, nowMs + FRED_BOARD_INTERVAL_MS);
+        void pollHousingBoard(db, config, { emitEvents: true })
+          .catch((error: unknown) => {
+            recordIngestError("housing", error);
+            nextPollAt.set(housingKey, Date.now() + FRED_BOARD_RETRY_MS);
+          })
+          .finally(() => {
+            inFlight.delete(housingKey);
+          });
+      }
+
+      const liqKey = "fred:liquidity";
+      const h41Ms = lastH41ReleaseMs(nowMs);
+      if (nowMs >= h41Ms && lastLiquidityH41TriggerMs < h41Ms) {
+        lastLiquidityH41TriggerMs = nowMs;
+        nextPollAt.set(liqKey, nowMs);
+      }
+      if (!inFlight.has(liqKey) && nowMs >= (nextPollAt.get(liqKey) ?? 0)) {
+        inFlight.add(liqKey);
+        nextPollAt.set(liqKey, nowMs + FRED_BOARD_INTERVAL_MS);
+        void pollLiquidityBoard(db, config, { emitEvents: true })
+          .then((res) => {
+            // If H.4.1 just passed and FRED hasn't published the new week yet, retry every 15m for up to 2h
+            const afterH41 = Date.now() - h41Ms;
+            if (!res.changed && afterH41 >= 0 && afterH41 < H41_RETRY_WINDOW_MS) {
+              nextPollAt.set(liqKey, Date.now() + H41_RETRY_INTERVAL_MS);
+            }
+          })
+          .catch((error: unknown) => {
+            recordIngestError("liquidity", error);
+            nextPollAt.set(liqKey, Date.now() + FRED_BOARD_RETRY_MS);
+          })
+          .finally(() => {
+            inFlight.delete(liqKey);
+          });
+      }
+
+      const vixKey = "fred:vix";
+      if (!inFlight.has(vixKey) && nowMs >= (nextPollAt.get(vixKey) ?? 0)) {
+        inFlight.add(vixKey);
+        nextPollAt.set(vixKey, nowMs + FRED_BOARD_INTERVAL_MS);
+        void pollVixBoard(db, config, { emitEvents: true })
+          .catch((error: unknown) => {
+            recordIngestError("vix", error);
+            nextPollAt.set(vixKey, Date.now() + FRED_BOARD_RETRY_MS);
+          })
+          .finally(() => {
+            inFlight.delete(vixKey);
+          });
+      }
+    }
+
+    // Drain durable Postgres webhook retry queue every 5 seconds
+    const retryKey = "webhooks:retries";
+    if (config.webhookSecret && !inFlight.has(retryKey) && nowMs >= (nextPollAt.get(retryKey) ?? 0)) {
+      inFlight.add(retryKey);
+      nextPollAt.set(retryKey, nowMs + 5_000);
+      void processDueWebhookRetries(db, config.webhookSecret)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight.delete(retryKey);
+        });
+    }
+
+    // Evaluate dead-man's switch & operational alerts every 2 minutes
+    const opsKey = "ops:alerts";
+    if (!inFlight.has(opsKey) && nowMs >= (nextPollAt.get(opsKey) ?? 0)) {
+      inFlight.add(opsKey);
+      nextPollAt.set(opsKey, nowMs + 2 * 60_000);
+      void evaluateOpsAlerts(db, config, { now })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight.delete(opsKey);
         });
     }
 
@@ -181,7 +339,7 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
       // Launch per-release poll concurrently so agencies never block each other
       void runEntryPoll(db, entry, scheduled.toUTC().toISO(), config, provider)
         .catch((error: unknown) => {
-          ingestErrors.set(entry.release, error instanceof Error ? error.message : String(error));
+          recordIngestError(entry.release, error);
         })
         .finally(() => {
           inFlight.delete(key);
@@ -191,23 +349,58 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     scheduleNext(earliestNextTick);
   };
 
+  state.backfillStatus = "running";
   void backfillAll(db, config, provider)
+    .then(() => {
+      state.backfillStatus = "done";
+      state.backfillCompletedAt = new Date().toISOString();
+      clearIngestError("backfill");
+    })
     .catch((error: unknown) => {
-      ingestErrors.set("backfill", error instanceof Error ? error.message : String(error));
+      state.backfillStatus = "error";
+      recordIngestError("backfill", error);
     })
     .finally(() => {
       if (!stopped) {
-        void tick().catch((error: unknown) => {
-          ingestErrors.set("scheduler", error instanceof Error ? error.message : String(error));
-        });
+        void listFredSnapshotMeta(db)
+          .then((metas) => {
+            const nowMs = Date.now();
+            const h41Ms = lastH41ReleaseMs(nowMs);
+            for (const m of metas) {
+              const updatedMs = Date.parse(m.updated_at);
+              if (!Number.isFinite(updatedMs)) continue;
+              if (nowMs - updatedMs < FRED_BOARD_INTERVAL_MS) {
+                nextPollAt.set(`fred:${m.board}`, updatedMs + FRED_BOARD_INTERVAL_MS);
+              }
+              if (m.board === "liquidity" && updatedMs >= h41Ms) {
+                lastLiquidityH41TriggerMs = updatedMs;
+              }
+            }
+            for (const board of ["housing", "liquidity", "vix"] as const) {
+              if (ingestErrors.has(board)) {
+                nextPollAt.set(`fred:${board}`, nowMs + FRED_BOARD_RETRY_MS);
+                if (board === "liquidity") lastLiquidityH41TriggerMs = nowMs;
+              }
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            if (!stopped) {
+              void tick().catch((error: unknown) => {
+                recordIngestError("scheduler", error);
+              });
+            }
+          });
       }
     });
 
   return () => {
     stopped = true;
+    state.running = false;
     if (timer) clearTimeout(timer);
     clearReconcileTimers();
     state.activeSnipers.clear();
+    state.inFlight.clear();
   };
 }
 
@@ -223,7 +416,9 @@ async function isEntryCaptured(db: Db, entry: StoredCalendarEntry): Promise<bool
     return Boolean(existing);
   }
   const existing = await getPrint(db, entry.release, entry.period);
-  return Boolean(existing && existing.source !== "seed");
+  if (!existing || existing.source === "seed") return false;
+  if (entry.estimate && existing.estimate !== entry.estimate) return false;
+  return true;
 }
 
 async function runEntryPoll(
@@ -235,17 +430,18 @@ async function runEntryPoll(
 ): Promise<void> {
   if (entry.release === "fomc") {
     await pollFomcMeeting(db, entry.date, entry.estimate === "sep");
-    ingestErrors.delete("fomc");
+    clearIngestError("fomc");
     return;
   }
   if (entry.release === "fomc_minutes") {
     await pollFomcMinutesMeeting(db, entry.period);
-    ingestErrors.delete("fomc_minutes");
+    clearIngestError("fomc_minutes");
     return;
   }
   await ingestRelease(db, entry.release, config, provider, "poll", {
     targetPeriod: entry.period,
     scheduledAt: scheduledIso,
+    estimate: entry.estimate,
   });
-  ingestErrors.delete(entry.release);
+  clearIngestError(entry.release);
 }

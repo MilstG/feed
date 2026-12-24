@@ -134,6 +134,61 @@ export const RELEASES: Record<string, ReleaseDef> = {
       employment: { unit: "index", label: "Services employment" },
     },
   },
+  umich: {
+    name: "University of Michigan Consumer Sentiment",
+    agency: "UMich",
+    time: "10:00",
+    metrics: {
+      sentiment: { unit: "index", label: "Consumer Sentiment Index" },
+      inflation_1y: { unit: "pct", label: "1-Year Inflation Expectations" },
+    },
+  },
+  durable_goods: {
+    name: "Durable Goods Orders",
+    agency: "Census",
+    time: "08:30",
+    metrics: {
+      headline_mm: { unit: "pct", label: "Durable goods new orders m/m" },
+      core_capital_mm: { unit: "pct", label: "Core capital goods orders (nondefense ex-aircraft) m/m" },
+    },
+  },
+  housing_starts: {
+    name: "Housing Starts & Building Permits",
+    agency: "Census",
+    time: "08:30",
+    metrics: {
+      starts: { unit: "thousands", label: "Housing starts, SAAR (thousands)" },
+      permits: { unit: "thousands", label: "Building permits, SAAR (thousands)" },
+      starts_mm: { unit: "pct", label: "Housing starts m/m" },
+      permits_mm: { unit: "pct", label: "Building permits m/m" },
+    },
+  },
+  industrial_production: {
+    name: "Industrial Production & Capacity Utilization",
+    agency: "Federal Reserve",
+    time: "09:15",
+    metrics: {
+      ip_mm: { unit: "pct", label: "Industrial production m/m" },
+      manufacturing_mm: { unit: "pct", label: "Manufacturing output m/m" },
+      capacity_util: { unit: "pct", label: "Capacity utilization rate" },
+    },
+  },
+  empire_state: {
+    name: "NY Fed Empire State Manufacturing",
+    agency: "NY Fed",
+    time: "08:30",
+    metrics: {
+      headline: { unit: "index", label: "General business conditions index" },
+    },
+  },
+  philly_fed: {
+    name: "Philly Fed Manufacturing",
+    agency: "Philly Fed",
+    time: "08:30",
+    metrics: {
+      headline: { unit: "index", label: "Current general activity index" },
+    },
+  },
   fomc: {
     name: "FOMC decision",
     agency: "Federal Reserve",

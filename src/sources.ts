@@ -10,6 +10,7 @@ import { appRoot } from "./db.js";
 import { atNewYork } from "./domain.js";
 import { parseBlsNewsRelease, parseFedMonetaryRss } from "./fast-parsers.js";
 import { extractFomcStatementText } from "./fomc-diff.js";
+import { fetchTextConditional } from "./http-cache.js";
 import { ismPeriodFromText, parseIsmReport } from "./ism.js";
 import {
   deriveBea,
@@ -72,8 +73,8 @@ export const FRED_SERIES: Record<
   jobs: [
     { metric: "nfp", id: "PAYEMS", transform: "diff", frequency: "monthly", digits: 0 },
     { metric: "unemployment", id: "UNRATE", transform: "level", frequency: "monthly", digits: 1 },
-    { metric: "ahe_mm", id: "AHETPI", transform: "mom", frequency: "monthly" },
-    { metric: "ahe_yy", id: "AHETPI", transform: "yoy", frequency: "monthly" },
+    { metric: "ahe_mm", id: "CES0500000003", transform: "mom", frequency: "monthly" },
+    { metric: "ahe_yy", id: "CES0500000003", transform: "yoy", frequency: "monthly" },
   ],
   claims: [
     { metric: "initial", id: "ICSA", transform: "level", frequency: "weekly", digits: 0 },
@@ -98,6 +99,31 @@ export const FRED_SERIES: Record<
     { metric: "openings", id: "JTSJOL", transform: "level", frequency: "monthly", digits: 0 },
     { metric: "hires", id: "JTSHIL", transform: "level", frequency: "monthly", digits: 0 },
     { metric: "quits", id: "JTSQUL", transform: "level", frequency: "monthly", digits: 0 },
+  ],
+  umich: [
+    { metric: "sentiment", id: "UMCSENT", transform: "level", frequency: "monthly", digits: 1 },
+    { metric: "inflation_1y", id: "MICH", transform: "level", frequency: "monthly", digits: 1 },
+  ],
+  durable_goods: [
+    { metric: "headline_mm", id: "DGORDER", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "core_capital_mm", id: "NEWORDER", transform: "mom", frequency: "monthly", digits: 1 },
+  ],
+  housing_starts: [
+    { metric: "starts", id: "HOUST", transform: "level", frequency: "monthly", digits: 0 },
+    { metric: "permits", id: "PERMIT", transform: "level", frequency: "monthly", digits: 0 },
+    { metric: "starts_mm", id: "HOUST", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "permits_mm", id: "PERMIT", transform: "mom", frequency: "monthly", digits: 1 },
+  ],
+  industrial_production: [
+    { metric: "ip_mm", id: "INDPRO", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "manufacturing_mm", id: "IPMAN", transform: "mom", frequency: "monthly", digits: 1 },
+    { metric: "capacity_util", id: "TCU", transform: "level", frequency: "monthly", digits: 1 },
+  ],
+  empire_state: [
+    { metric: "headline", id: "GACDISA066MSFRBNY", transform: "level", frequency: "monthly", digits: 1 },
+  ],
+  philly_fed: [
+    { metric: "headline", id: "GACDFSA066MSFRBPHI", transform: "level", frequency: "monthly", digits: 1 },
   ],
 };
 
@@ -134,6 +160,16 @@ export async function fetchPrimary(release: string, config: AppConfig): Promise<
     case "ism_manufacturing":
     case "ism_services":
       return fetchIsm(release);
+    case "umich":
+    case "durable_goods":
+    case "housing_starts":
+    case "industrial_production":
+    case "empire_state":
+    case "philly_fed": {
+      const fred = await fetchFredBackup(release, config);
+      if (!fred) throw new Error(`FRED_API_KEY is required for ${release}`);
+      return fred;
+    }
     default:
       throw new Error(`No primary source for ${release}`);
   }
@@ -143,8 +179,17 @@ export async function fetchBlsNewsRelease(release: string): Promise<SourceBundle
   const slug = BLS_NEWS_SLUGS[release];
   if (!slug) return null;
   const url = `https://www.bls.gov/news.release/${slug}.nr0.htm`;
-  const html = await getText(url, true);
-  const actuals = parseBlsNewsRelease(release, html);
+  const fetched = await fetchTextConditional(
+    url,
+    {
+      "user-agent": USER_AGENT,
+      accept: "text/html,*/*",
+      ...NO_CACHE_HEADERS,
+    },
+    10_000,
+  );
+  if (fetched.notModified || !fetched.text) return null;
+  const actuals = parseBlsNewsRelease(release, fetched.text);
   if (!actuals) return null;
   return {
     actuals: [actuals],
@@ -153,6 +198,15 @@ export async function fetchBlsNewsRelease(release: string): Promise<SourceBundle
     fastPath: true,
   };
 }
+
+const FRED_PRIMARY_RELEASES = new Set([
+  "umich",
+  "durable_goods",
+  "housing_starts",
+  "industrial_production",
+  "empire_state",
+  "philly_fed",
+]);
 
 /**
  * Races all available sources for a release concurrently and resolves as soon as
@@ -169,7 +223,7 @@ export async function raceReleaseForPeriod(
     racers.push(() => fetchBlsNewsRelease(release));
   }
   racers.push(() => fetchPrimary(release, config));
-  if (FRED_SERIES[release] && config.fredApiKey) {
+  if (FRED_SERIES[release] && config.fredApiKey && !FRED_PRIMARY_RELEASES.has(release)) {
     racers.push(() => fetchFredBackup(release, config));
   }
 
@@ -309,6 +363,39 @@ async function fetchBea(release: string, config: AppConfig): Promise<SourceBundl
   };
 }
 
+const QUARTER_ORDINAL: Record<string, string> = {
+  Q1: "(?:1st|first)",
+  Q2: "(?:2nd|second)",
+  Q3: "(?:3rd|third)",
+  Q4: "(?:4th|fourth)",
+};
+
+export function hasBeaGdpEstimateInRss(xml: string, period: string, estimate: string): boolean {
+  const match = /^(\d{4})-(Q[1-4])$/.exec(period);
+  if (!match) return false;
+  const year = match[1];
+  const ordinal = QUARTER_ORDINAL[match[2]];
+  if (!ordinal) return false;
+  const estPattern = new RegExp(`\\b${estimate}\\b`, "i");
+  const periodPattern = new RegExp(`${ordinal}\\s+quarter(?:\\s+and\\s+year)?\\s+${year}`, "i");
+  for (const item of xml.split(/<item[\s>]/i).slice(1)) {
+    const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(item)?.[1] ?? "";
+    if (!/\bgdp\b|gross domestic product/i.test(title)) continue;
+    if (/by state|by county/i.test(title) && !/third estimate/i.test(title)) continue;
+    if (estPattern.test(title) && periodPattern.test(title)) return true;
+  }
+  return false;
+}
+
+export async function isBeaGdpEstimatePublished(period: string, estimate: string): Promise<boolean | null> {
+  try {
+    const xml = await getText("https://apps.bea.gov/rss/rss.xml", true);
+    return hasBeaGdpEstimateInRss(xml, period, estimate);
+  } catch {
+    return null;
+  }
+}
+
 async function fetchCensus(config: AppConfig): Promise<SourceBundle> {
   if (!config.censusApiKey) throw new Error("CENSUS_API_KEY is not set");
   const year = new Date().getFullYear();
@@ -370,9 +457,15 @@ async function fetchDol(): Promise<SourceBundle> {
 }
 
 async function fetchIsm(release: string): Promise<SourceBundle> {
+  const wanted = release === "ism_manufacturing" ? "manufacturing" : "services";
+
+  // 1. Primary: Official ISM press releases on PR Newswire (no CAPTCHA, structured AT A GLANCE tables)
+  const prnBundle = await fetchIsmFromPrNewswire(wanted).catch(() => null);
+  if (prnBundle) return prnBundle;
+
+  // 2. Fallback: ismworld.org Report On Business hub
   const hub = "https://www.ismworld.org/supply-management-news-and-reports/reports/ism-report-on-business/";
   const html = await getText(hub, true);
-  const wanted = release === "ism_manufacturing" ? "manufacturing" : "services";
   const links = [...html.matchAll(/href="([^"]+)"/g)]
     .map((match) => new URL(match[1], hub).toString())
     .filter((link) => /ismworld\.org/i.test(link) && /report|pmi|rob/i.test(link));
@@ -394,6 +487,45 @@ async function fetchIsm(release: string): Promise<SourceBundle> {
     return { actuals: [{ period, values }], source: "ism", sourceUrl: link };
   }
   throw new Error("ISM release page did not match the Report On Business parser");
+}
+
+async function fetchIsmFromPrNewswire(wanted: "manufacturing" | "services"): Promise<SourceBundle | null> {
+  const newsroom = "https://www.prnewswire.com/news/institute-for-supply-management/";
+  const html = await getText(newsroom, true);
+  const pattern =
+    wanted === "manufacturing"
+      ? /href="((?:https?:\/\/www\.prnewswire\.com)?\/news-releases\/[^"]*manufacturing-pmi[^"]*\.html)"/gi
+      : /href="((?:https?:\/\/www\.prnewswire\.com)?\/news-releases\/[^"]*services-pmi[^"]*\.html)"/gi;
+  const links = [...new Set([...html.matchAll(pattern)].map((m) => new URL(m[1], newsroom).toString()))].slice(0, 3);
+  if (!links.length) return null;
+
+  const pages = await Promise.all(
+    links.map(async (link) => ({
+      link,
+      page: await getText(link, true).catch(() => ""),
+    })),
+  );
+
+  const actuals: Actuals[] = [];
+  const seenPeriods = new Set<string>();
+
+  for (const { link, page } of pages) {
+    if (!page) continue;
+    const parsed = parseIsmReport(page);
+    if (!parsed || parsed.kind !== wanted) continue;
+    const period = ismPeriodFromText(page, null);
+    if (!period || seenPeriods.has(period)) continue;
+    const values: Record<string, number> = {};
+    for (const [metric, value] of Object.entries(parsed.metrics)) if (value != null) values[metric] = value;
+    if (!Object.keys(values).length) continue;
+    seenPeriods.add(period);
+    actuals.push({ period, values, sourceUrl: link });
+  }
+
+  if (!actuals.length) return null;
+  actuals.sort((a, b) => a.period.localeCompare(b.period));
+  const primaryUrl = actuals.at(-1)?.sourceUrl ?? links[0];
+  return { actuals, source: "ism-prnewswire", sourceUrl: primaryUrl };
 }
 
 export async function fetchCalendars(): Promise<CalendarEntry[]> {
