@@ -9,6 +9,15 @@ import {
   type FedSpeechRecord,
   type FomcMinutesRecord,
 } from "./fed-extra.js";
+import {
+  fetchHousingBoard,
+  fetchLiquidityBoard,
+  fetchVixBoard,
+  type FredFetchOptions,
+  type HousingBoardPayload,
+  type LiquidityBoardPayload,
+  type VixBoardPayload,
+} from "./fred-boards.js";
 import { fetchNowcastConsensus } from "./nowcast.js";
 import {
   fetchCalendars,
@@ -32,9 +41,11 @@ import {
   upsertFedSpeech,
   upsertFomc,
   upsertFomcMinutes,
+  upsertFredSnapshot,
   upsertMarketRates,
   upsertTreasuryAuctions,
   type FomcRecord,
+  type FredSnapshotRecord,
   type PublishResult,
 } from "./store.js";
 import { fetchMarketRates, fetchTreasuryAuctions, type TreasuryAuctionRecord } from "./treasury.js";
@@ -184,6 +195,18 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
     } catch (error) {
       recordIngestError(release, error);
     }
+  }
+
+  if (config.fredApiKey) {
+    await pollHousingBoard(db, config, { emitEvents: false }).catch((error: unknown) => {
+      recordIngestError("housing", error);
+    });
+    await pollLiquidityBoard(db, config, { emitEvents: false }).catch((error: unknown) => {
+      recordIngestError("liquidity", error);
+    });
+    await pollVixBoard(db, config, { emitEvents: false }).catch((error: unknown) => {
+      recordIngestError("vix", error);
+    });
   }
 }
 
@@ -404,6 +427,101 @@ export async function pollMarketRates(db: Db, config: AppConfig): Promise<{ coun
   const count = await upsertMarketRates(db, rates);
   clearIngestError("rates");
   return { count };
+}
+
+export interface FredBoardPollOptions extends FredFetchOptions {
+  emitEvents?: boolean;
+}
+
+export async function pollHousingBoard(
+  db: Db,
+  config: Pick<AppConfig, "fredApiKey">,
+  options?: FredBoardPollOptions,
+): Promise<{ snapshot: FredSnapshotRecord<HousingBoardPayload>; created: boolean; changed: boolean }> {
+  const { payload, sig } = await fetchHousingBoard(config, options);
+  const result = await upsertFredSnapshot(db, "housing", payload, sig, options?.nowMs);
+  clearIngestError("housing");
+  if (options?.emitEvents !== false && result.changed) {
+    const rate30 = payload.series.rate30?.last;
+    const spread = payload.series.spread?.last;
+    await publishFeedEvent(db, {
+      type: "fred_board",
+      board: "housing",
+      data_ts: result.snapshot.data_ts,
+      as_of: result.snapshot.as_of,
+      created: result.created,
+      at: new Date().toISOString(),
+      headline: `FRED Housing board updated (${Object.keys(payload.series).length}/7 series)`,
+      source: "fred",
+      summary: {
+        series_count: Object.keys(payload.series).length,
+        missing_count: payload.missing.length,
+        rate30: rate30 ? `${rate30.v}% (${rate30.d})` : null,
+        spread_bp: spread ? `${spread.v}bp (${spread.d})` : null,
+      },
+    });
+  }
+  return result;
+}
+
+export async function pollLiquidityBoard(
+  db: Db,
+  config: Pick<AppConfig, "fredApiKey">,
+  options?: FredBoardPollOptions,
+): Promise<{ snapshot: FredSnapshotRecord<LiquidityBoardPayload>; created: boolean; changed: boolean }> {
+  const { payload, sig } = await fetchLiquidityBoard(config, options);
+  const result = await upsertFredSnapshot(db, "liquidity", payload, sig, options?.nowMs);
+  clearIngestError("liquidity");
+  if (options?.emitEvents !== false && result.changed) {
+    const netLast = payload.derived?.last;
+    await publishFeedEvent(db, {
+      type: "fred_board",
+      board: "liquidity",
+      data_ts: result.snapshot.data_ts,
+      as_of: result.snapshot.as_of,
+      created: result.created,
+      at: new Date().toISOString(),
+      headline: netLast
+        ? `Fed H.4.1 Liquidity: net $${netLast.v}B (${netLast.d})`
+        : `Fed H.4.1 Liquidity board updated (${Object.keys(payload.levels).length}/10 series)`,
+      source: "fred",
+      summary: {
+        net_liq_bn: netLast?.v ?? null,
+        net_liq_date: netLast?.d ?? null,
+        pct_gdp: netLast?.pctGdp ?? null,
+        series_count: Object.keys(payload.levels).length,
+      },
+    });
+  }
+  return result;
+}
+
+export async function pollVixBoard(
+  db: Db,
+  config: Pick<AppConfig, "fredApiKey">,
+  options?: FredBoardPollOptions,
+): Promise<{ snapshot: FredSnapshotRecord<VixBoardPayload>; created: boolean; changed: boolean }> {
+  const { payload, sig } = await fetchVixBoard(config, options);
+  const result = await upsertFredSnapshot(db, "vix", payload, sig, options?.nowMs);
+  clearIngestError("vix");
+  if (options?.emitEvents !== false && result.changed) {
+    await publishFeedEvent(db, {
+      type: "fred_board",
+      board: "vix",
+      data_ts: result.snapshot.data_ts,
+      as_of: result.snapshot.as_of,
+      created: result.created,
+      at: new Date().toISOString(),
+      headline: `FRED VIXCLS: ${payload.last.v} (${payload.last.d})`,
+      source: "fred",
+      summary: {
+        last_v: payload.last.v,
+        last_d: payload.last.d,
+        n: payload.n,
+      },
+    });
+  }
+  return result;
 }
 
 export async function publishFeedEvent(db: Db, event: FeedEvent): Promise<FeedEvent> {

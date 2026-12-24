@@ -1577,5 +1577,106 @@ export async function listOpsAlerts(db: Db, options?: { activeOnly?: boolean; li
   }));
 }
 
+// --- FRED Macro Boards (Housing, H.4.1 Liquidity, VIXCLS) ---
+
+export interface FredSnapshotRecord<T = unknown> {
+  board: string;
+  data_ts: number;
+  as_of: string;
+  sig: string;
+  payload: T;
+  updated_at: string;
+}
+
+export interface FredSnapshotMeta {
+  board: string;
+  data_ts: number;
+  as_of: string;
+  sig: string;
+  updated_at: string;
+}
+
+export async function upsertFredSnapshot<T>(
+  db: Db,
+  board: string,
+  payload: T,
+  sig: string,
+  nowMs = Date.now(),
+): Promise<{ snapshot: FredSnapshotRecord<T>; created: boolean; changed: boolean }> {
+  const existing = await db.query<{ sig: string; data_ts: string | number; as_of: string | Date }>(
+    "select sig, data_ts, as_of from fred_snapshots where board = $1",
+    [board],
+  );
+  const prev = existing[0];
+  const created = !prev;
+  const changed = !prev || prev.sig !== sig;
+  const dataTs = changed ? nowMs : Number(prev.data_ts);
+  const asOfIso = changed ? new Date(nowMs).toISOString() : new Date(prev.as_of).toISOString();
+  const updatedIso = new Date(nowMs).toISOString();
+
+  await db.query(
+    `insert into fred_snapshots (board, data_ts, as_of, sig, payload, updated_at)
+     values ($1, $2, $3::timestamptz, $4, $5::jsonb, $6::timestamptz)
+     on conflict (board) do update set
+       data_ts = excluded.data_ts,
+       as_of = excluded.as_of,
+       sig = excluded.sig,
+       payload = excluded.payload,
+       updated_at = excluded.updated_at`,
+    [board, dataTs, asOfIso, sig, JSON.stringify(payload), updatedIso],
+  );
+
+  return {
+    created,
+    changed,
+    snapshot: {
+      board,
+      data_ts: dataTs,
+      as_of: asOfIso,
+      sig,
+      payload,
+      updated_at: updatedIso,
+    },
+  };
+}
+
+export async function getFredSnapshot<T = unknown>(db: Db, board: string): Promise<FredSnapshotRecord<T> | null> {
+  const rows = await db.query<{
+    board: string;
+    data_ts: string | number;
+    as_of: string | Date;
+    sig: string;
+    payload: T | string;
+    updated_at: string | Date;
+  }>("select board, data_ts, as_of, sig, payload, updated_at from fred_snapshots where board = $1", [board]);
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    board: row.board,
+    data_ts: Number(row.data_ts),
+    as_of: new Date(row.as_of).toISOString(),
+    sig: row.sig,
+    payload: (typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload) as T,
+    updated_at: new Date(row.updated_at).toISOString(),
+  };
+}
+
+export async function listFredSnapshotMeta(db: Db): Promise<FredSnapshotMeta[]> {
+  const rows = await db.query<{
+    board: string;
+    data_ts: string | number;
+    as_of: string | Date;
+    sig: string;
+    updated_at: string | Date;
+  }>("select board, data_ts, as_of, sig, updated_at from fred_snapshots order by board");
+  return rows.map((row) => ({
+    board: row.board,
+    data_ts: Number(row.data_ts),
+    as_of: new Date(row.as_of).toISOString(),
+    sig: row.sig,
+    updated_at: new Date(row.updated_at).toISOString(),
+  }));
+}
+
 
 

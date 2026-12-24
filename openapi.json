@@ -110,6 +110,37 @@
         "responses": { "200": { "description": "Rate observations." } }
       }
     },
+    "/housing": {
+      "get": {
+        "summary": "FRED Housing & Credit board (30y mortgage rate, single/multifamily starts, months' supply, new home sales, median sales price, BBB OAS).",
+        "responses": {
+          "200": { "description": "Housing board snapshot." },
+          "404": { "description": "Snapshot not yet populated." }
+        }
+      }
+    },
+    "/liquidity": {
+      "get": {
+        "summary": "Federal Reserve H.4.1 Liquidity board (total assets, Treasuries, MBS, TGA, ON RRP, bank reserves, GDP, SOFR, IORB, and derived net liquidity + YTD attribution).",
+        "responses": {
+          "200": { "description": "Liquidity board snapshot." },
+          "404": { "description": "Snapshot not yet populated." }
+        }
+      }
+    },
+    "/vix": {
+      "get": {
+        "summary": "CBOE VIX close (FRED VIXCLS) daily history from 2019-01-01 to present.",
+        "parameters": [
+          { "name": "since", "in": "query", "schema": { "type": "string", "format": "date", "example": "2024-01-01" } }
+        ],
+        "responses": {
+          "200": { "description": "VIX daily closes." },
+          "400": { "description": "Invalid since date." },
+          "404": { "description": "Snapshot not yet populated." }
+        }
+      }
+    },
     "/ops/alerts": {
       "get": {
         "summary": "Operational and dead-man's switch alerts (late releases, missing Tier-1 consensus, repeated ingest errors).",
@@ -239,7 +270,7 @@
     },
     "/admin/poll/{release}": {
       "post": {
-        "summary": "Force an immediate live poll for a release (or fomc, fomc_minutes, speeches). Bypasses scheduler wait windows.",
+        "summary": "Force an immediate live poll for a release (or fomc, fomc_minutes, speeches, treasury, rates, housing, liquidity, vix). Bypasses scheduler wait windows.",
         "parameters": [{ "name": "release", "in": "path", "required": true, "schema": { "type": "string" } }],
         "responses": {
           "200": { "description": "Captured or unchanged." },
