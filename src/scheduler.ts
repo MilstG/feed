@@ -8,6 +8,7 @@ import {
   backfillAll,
   clearIngestError,
   clearReconcileTimers,
+  ingestErrors,
   ingestRelease,
   pollFedSpeeches,
   pollFomcMeeting,
@@ -373,6 +374,12 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
               }
               if (m.board === "liquidity" && updatedMs >= h41Ms) {
                 lastLiquidityH41TriggerMs = updatedMs;
+              }
+            }
+            for (const board of ["housing", "liquidity", "vix"] as const) {
+              if (ingestErrors.has(board)) {
+                nextPollAt.set(`fred:${board}`, nowMs + FRED_BOARD_RETRY_MS);
+                if (board === "liquidity") lastLiquidityH41TriggerMs = nowMs;
               }
             }
           })
