@@ -162,7 +162,7 @@
         "summary": "Recent prints for one release.",
         "parameters": [
           { "name": "release", "in": "path", "required": true, "schema": { "type": "string" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 100 } }
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 24, "maximum": 600 } }
         ],
         "responses": { "200": { "description": "Prints, newest period first." } }
       }
