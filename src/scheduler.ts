@@ -22,6 +22,7 @@ import {
   recordIngestError,
   refreshCalendars,
 } from "./ingest.js";
+import { pollMacroMonitor } from "./macro-monitor.js";
 import { evaluateOpsAlerts } from "./ops-alerts.js";
 import { processDueWebhookRetries } from "./server.js";
 import { getFomc, getFomcMinutes, getPrint, listCalendar, listFredSnapshotMeta, type StoredCalendarEntry } from "./store.js";
@@ -278,6 +279,18 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
         });
     }
 
+    // Probe external Corporate Filings service (macro.ts9.tools) every 60 seconds
+    const macroMonKey = "macro:monitor";
+    if (config.macroFilingsUrl && !inFlight.has(macroMonKey) && nowMs >= (nextPollAt.get(macroMonKey) ?? 0)) {
+      inFlight.add(macroMonKey);
+      nextPollAt.set(macroMonKey, nowMs + 60_000);
+      void pollMacroMonitor(config)
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight.delete(macroMonKey);
+        });
+    }
+
     // Evaluate dead-man's switch & operational alerts every 2 minutes
     const opsKey = "ops:alerts";
     if (!inFlight.has(opsKey) && nowMs >= (nextPollAt.get(opsKey) ?? 0)) {
@@ -350,6 +363,16 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
   };
 
   state.backfillStatus = "running";
+  if (config.macroFilingsUrl) {
+    const macroMonKey = "macro:monitor";
+    inFlight.add(macroMonKey);
+    nextPollAt.set(macroMonKey, Date.now() + 60_000);
+    void pollMacroMonitor(config)
+      .catch(() => undefined)
+      .finally(() => {
+        inFlight.delete(macroMonKey);
+      });
+  }
   void backfillAll(db, config, provider)
     .then(() => {
       state.backfillStatus = "done";
