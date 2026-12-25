@@ -20,7 +20,6 @@ import {
 } from "./fred-boards.js";
 import { fetchNowcastConsensus } from "./nowcast.js";
 import {
-  bundledHistory,
   fetchCalendars,
   fetchFomcDirect,
   fetchFredBackup,
@@ -47,7 +46,6 @@ import {
   upsertTreasuryAuctions,
   type FomcRecord,
   type FredSnapshotRecord,
-  type HistoryRow,
   type PublishResult,
 } from "./store.js";
 import { fetchMarketRates, fetchTreasuryAuctions, type TreasuryAuctionRecord } from "./treasury.js";
@@ -249,15 +247,10 @@ export async function ingestRelease(
     bundle = raced.bundle;
     needsReconcile = raced.needsReconcile;
   } else {
-    try {
-      bundle = await loadBundle(release, config);
-    } catch (error) {
-      if (mode === "backfill") await fillHistory(db, release, []);
-      throw error;
-    }
+    bundle = await loadBundle(release, config);
   }
 
-  const rows: HistoryRow[] = bundle.actuals.map((row) => ({
+  const rows = bundle.actuals.map((row) => ({
     ...row,
     estimate:
       options?.estimate && options.targetPeriod && row.period === options.targetPeriod
@@ -266,7 +259,6 @@ export async function ingestRelease(
     source: bundle.source,
     sourceUrl: row.sourceUrl ?? bundle.sourceUrl,
   }));
-  if (mode === "backfill" && rows.length < 12) await fillHistory(db, release, rows);
   if (!rows.length) return null;
 
   let result: PublishResult | null = null;
@@ -329,22 +321,6 @@ export async function ingestRelease(
   }
 
   return result;
-}
-
-// Adds the bundled FRED history under whatever the live source returned. A stored print from an official source is never replaced.
-async function fillHistory(db: Db, release: string, rows: HistoryRow[]): Promise<void> {
-  const history = await bundledHistory(release);
-  if (!history.length) return;
-  const keep = new Set(rows.map((row) => row.period));
-  const stored = await db.query<{ period: string }>(
-    "select period from release_prints where release_id = $1 and source not in ('seed', 'fred')",
-    [release],
-  );
-  for (const row of stored) keep.add(row.period);
-  const fill: HistoryRow[] = history
-    .filter((row) => !keep.has(row.period))
-    .map((row) => ({ ...row, source: "fred", sourceUrl: "https://fred.stlouisfed.org/" }));
-  if (fill.length) await replaceHistory(db, release, fill, "fred");
 }
 
 export async function pollFomcMeeting(
