@@ -4,6 +4,7 @@ import type { AppConfig } from "./config.js";
 import type { Db } from "./db.js";
 import { ZONE, atNewYork } from "./domain.js";
 import { listIngestErrorDetails } from "./ingest.js";
+import { getMacroMonitorSnapshot } from "./macro-monitor.js";
 import {
   getFomc,
   getFomcMinutes,
@@ -33,7 +34,7 @@ export interface OpsAlertCheckResult {
  */
 export async function evaluateOpsAlerts(
   db: Db,
-  config: Pick<AppConfig, "opsWebhookUrl">,
+  config: Pick<AppConfig, "opsWebhookUrl"> & Partial<Pick<AppConfig, "macroFilingsUrl">>,
   options?: { now?: DateTime; fetchImpl?: typeof fetch },
 ): Promise<OpsAlertCheckResult> {
   const now = (options?.now ?? DateTime.now()).setZone(ZONE);
@@ -118,6 +119,29 @@ export async function evaluateOpsAlerts(
     }
   }
 
+  // 4. External Corporate Filings service (macro.ts9.tools) monitor alerts (>= 3 consecutive checks)
+  const macroSnap = getMacroMonitorSnapshot(
+    config.macroFilingsUrl !== undefined ? { macroFilingsUrl: config.macroFilingsUrl } : undefined,
+  );
+  const activeMacroKeys = new Set<string>();
+  if (macroSnap.configured && macroSnap.checked_at) {
+    for (const issue of macroSnap.issues) {
+      activeMacroKeys.add(issue.key);
+      if (issue.consecutive < 3) continue;
+      const alert = await upsertOpsAlert(db, {
+        id: randomUUID(),
+        alert_key: issue.key,
+        severity: issue.severity,
+        area: `macro:${issue.lane}`,
+        message: issue.message,
+      });
+      if (alert.newlyFired) {
+        fired.push(alert.record);
+        await dispatchOpsWebhook(config.opsWebhookUrl, alert.record, options?.fetchImpl);
+      }
+    }
+  }
+
   const openAlerts = await listOpsAlerts(db, { activeOnly: true, limit: 100 });
   for (const open of openAlerts) {
     if (open.alert_key.startsWith("ingest_error:") && !activeErrorKeys.has(open.alert_key)) {
@@ -125,6 +149,8 @@ export async function evaluateOpsAlerts(
     } else if (open.alert_key.startsWith("missing_consensus:") && !activeMissingKeys.has(open.alert_key)) {
       if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
     } else if (open.alert_key.startsWith("late_release:") && !activeLateKeys.has(open.alert_key)) {
+      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
+    } else if (open.alert_key.startsWith("macro_service:") && (macroSnap.checked_at || !macroSnap.configured) && !activeMacroKeys.has(open.alert_key)) {
       if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
     }
   }

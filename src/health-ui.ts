@@ -583,6 +583,36 @@ export const HEALTH_DASHBOARD_HTML = `<!doctype html>
         </div>
       </section>
 
+      <section id="macro-svc-panel" class="panel" aria-label="Corporate Filings Service Monitor">
+        <div class="panel-head">
+          <h2 class="panel-title">
+            Corporate Filings Service
+            <a id="macro-svc-link" href="https://macro.ts9.tools/status" target="_blank" rel="noopener" class="mono" style="font-size:11.5px;font-weight:500;">macro.ts9.tools</a>
+            <span id="macro-svc-badge" class="badge neutral">checking</span>
+          </h2>
+          <div class="panel-actions">
+            <span id="macro-svc-meta" class="mono muted" style="font-size:11.5px;">—</span>
+            <button id="macro-svc-check-btn" class="small" title="Probe macro.ts9.tools/health now">Check Now</button>
+          </div>
+        </div>
+        <div class="panel-body flush table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Lane</th>
+                <th>Coverage</th>
+                <th>Poller</th>
+                <th>Last Sync</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="macro-svc-body">
+              <tr><td colspan="5" class="muted">Probing macro.ts9.tools...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="panel" aria-label="Recent Capture Latency">
         <div class="panel-head">
           <h2 class="panel-title">Recent Capture Latency</h2>
@@ -864,6 +894,7 @@ function renderHealth(h) {
 
   renderReleases(h);
   renderFredBoards(h);
+  renderMacroService(h);
   renderSources(h);
   renderScheduler(h);
   renderDatabase(h);
@@ -904,6 +935,81 @@ function renderFredBoards(h) {
   document.querySelectorAll(".fred-poll-btn").forEach((btn) => {
     btn.onclick = () => triggerPoll(btn.getAttribute("data-board"), btn);
   });
+}
+
+function renderMacroService(h) {
+  const m = h.macro_service;
+  const panel = $("macro-svc-panel");
+  if (!m || !m.configured) {
+    panel.style.display = "none";
+    return;
+  }
+  panel.style.display = "";
+
+  const link = $("macro-svc-link");
+  if (m.url) {
+    const cleanUrl = String(m.url).replace(/\\/+$/, "");
+    link.href = cleanUrl + "/status";
+    link.textContent = cleanUrl.replace(/^https?:\\/\\//i, "");
+  }
+
+  const badge = $("macro-svc-badge");
+  const stMap = {
+    ok: { cls: "ok", label: "ALL LANES OK" },
+    degraded: { cls: "warn", label: "DEGRADED" },
+    down: { cls: "err", label: "UNREACHABLE" },
+    unknown: { cls: "neutral", label: "PENDING" },
+  };
+  const st = stMap[m.status] || stMap.unknown;
+  badge.className = "badge " + st.cls;
+  badge.innerHTML = '<span class="dot"></span>' + st.label;
+
+  const metaParts = [];
+  if (m.latency_ms != null) metaParts.push(m.latency_ms + "ms");
+  if (m.rss_mb != null) metaParts.push(m.rss_mb + " MB");
+  if (m.uptime_seconds != null) metaParts.push("up " + fmtUptime(m.uptime_seconds));
+  if (m.checked_at) metaParts.push(fmtAgo(m.checked_at));
+  $("macro-svc-meta").textContent = metaParts.join(" · ") || "—";
+
+  const checkBtn = $("macro-svc-check-btn");
+  checkBtn.disabled = !apiKey;
+  checkBtn.title = apiKey ? "Probe macro.ts9.tools/health now" : "Unlock with MACRO_API_KEY to trigger manual check";
+  checkBtn.onclick = () => triggerPoll("macro-service", checkBtn);
+
+  const lanes = m.lanes || [];
+  if (!lanes.length) {
+    const msg = m.error ? "Unreachable: " + m.error : "Waiting for first health check...";
+    $("macro-svc-body").innerHTML =
+      '<tr><td colspan="5" class="' + (m.error ? "text-err" : "muted") + '">' + esc(msg) + "</td></tr>";
+    return;
+  }
+
+  $("macro-svc-body").innerHTML = lanes.map((l) => {
+    let bCls = "neutral", bLabel = "Unknown";
+    if (l.status === "ok") { bCls = "ok"; bLabel = "OK"; }
+    else if (l.status === "degraded") { bCls = "warn"; bLabel = "Degraded"; }
+    else if (l.status === "paused") { bCls = "warn"; bLabel = "Paused"; }
+    else if (l.status === "down") { bCls = "err"; bLabel = "Down"; }
+
+    const pollerHtml = l.ingest_on == null
+      ? '<span class="muted">—</span>'
+      : l.ingest_on
+        ? '<span class="badge ok"><span class="dot"></span>ON</span>'
+        : '<span class="badge warn"><span class="dot"></span>PAUSED</span>';
+
+    return (
+      "<tr>" +
+        "<td><strong>" + esc(l.label) + "</strong>" +
+          (l.detail ? '<div class="muted" style="font-size:11px;">' + esc(l.detail) + "</div>" : "") +
+          (l.error ? '<div class="text-err" style="font-size:11px;margin-top:2px;">' + esc(l.error) + "</div>" : "") +
+        "</td>" +
+        '<td class="mono">' + esc(l.summary || "—") + "</td>" +
+        "<td>" + pollerHtml + "</td>" +
+        '<td class="mono muted" title="' + esc(l.last_sync_at || "") + '">' + esc(l.last_sync_at ? fmtAgo(l.last_sync_at) : "—") + "</td>" +
+        '<td><span class="badge ' + bCls + '"><span class="dot"></span>' + esc(bLabel) + "</span></td>" +
+      "</tr>"
+    );
+  }).join("");
 }
 
 function renderReleases(h) {
@@ -1213,6 +1319,7 @@ $("unlock-btn").onclick = () => {
   if (lastHealth) {
     renderReleases(lastHealth);
     renderFredBoards(lastHealth);
+    renderMacroService(lastHealth);
   }
   void loadWebhookDeliveries();
 };

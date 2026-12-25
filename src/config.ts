@@ -14,6 +14,7 @@ export interface AppConfig {
   pollWindowMinutes: number;
   rateLimitPerMin: number;
   databaseUrl: string;
+  macroFilingsUrl: string;
 }
 
 function read(name: string): string {
@@ -25,6 +26,11 @@ export function getConfig(): AppConfig {
   const interval = Number(read("POLL_INTERVAL_MS") || "25000");
   const burst = Number(read("BURST_INTERVAL_MS") || "1000");
   const rateLimit = Number(read("RATE_LIMIT_PER_MIN") || "180");
+  const rawMacroFilings = read("MACRO_FILINGS_URL");
+  const macroFilingsUrl =
+    rawMacroFilings.toLowerCase() === "off" || rawMacroFilings === "0"
+      ? ""
+      : (rawMacroFilings || "https://macro.ts9.tools").replace(/\/+$/, "");
   return {
     port: Number(read("PORT") || "8080"),
     apiKey: read("MACRO_API_KEY"),
@@ -41,6 +47,7 @@ export function getConfig(): AppConfig {
     pollWindowMinutes: Number.isFinite(windowMinutes) && windowMinutes > 0 ? windowMinutes : 30,
     rateLimitPerMin: Number.isFinite(rateLimit) && rateLimit >= 10 ? rateLimit : 180,
     databaseUrl: read("DATABASE_URL"),
+    macroFilingsUrl,
   };
 }
 

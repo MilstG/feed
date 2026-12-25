@@ -34,6 +34,7 @@ import {
   pollTreasuryAuctions,
   pollVixBoard,
 } from "./ingest.js";
+import { getMacroMonitorSnapshot, pollMacroMonitor } from "./macro-monitor.js";
 import { schedulerStatus } from "./scheduler.js";
 import {
   addWebhook,
@@ -277,7 +278,7 @@ export function buildServer(db: Db): FastifyInstance {
     const activeOpsAlerts = await listOpsAlerts(db, { activeOnly: true, limit: 20 }).catch(() => []);
     for (const alert of activeOpsAlerts) {
       issues.push({
-        severity: alert.severity,
+        severity: alert.alert_key.startsWith("macro_service:") ? "warning" : alert.severity,
         area: alert.area,
         message: alert.message,
       });
@@ -300,6 +301,20 @@ export function buildServer(db: Db): FastifyInstance {
         ];
       }),
     );
+
+    const macroService = getMacroMonitorSnapshot(config);
+    const activeOpsAlertKeys = new Set(activeOpsAlerts.map((a) => a.alert_key));
+    if (macroService.configured && macroService.checked_at) {
+      for (const mIssue of macroService.issues) {
+        if (activeOpsAlertKeys.has(mIssue.key)) continue;
+        issues.push({
+          severity: "warning",
+          area: `macro:${mIssue.lane}`,
+          message: mIssue.message,
+          action: "Inspect macro.ts9.tools/status or click Check Now in the Corporate Filings Service panel.",
+        });
+      }
+    }
 
     const hasCritical = issues.some((i) => i.severity === "critical");
     const hasWarning = issues.some((i) => i.severity === "warning");
@@ -340,6 +355,7 @@ export function buildServer(db: Db): FastifyInstance {
       },
       releases: releaseRows,
       fred_boards: fredBoards,
+      macro_service: macroService,
       webhooks: webhooksSummary,
       latency,
       ingest_errors: Object.fromEntries(ingestErrors),
@@ -788,6 +804,28 @@ export function buildServer(db: Db): FastifyInstance {
       } catch (error) {
         return reply.code(502).send({ error: "poll_failed", message: error instanceof Error ? error.message : String(error) });
       }
+    }
+    if (release === "macro-service") {
+      if (!config.macroFilingsUrl) {
+        return reply.code(503).send({
+          error: "macro_service_unconfigured",
+          message: "MACRO_FILINGS_URL is disabled.",
+        });
+      }
+      const snap = await pollMacroMonitor(config);
+      if (snap.status === "down") {
+        return reply.code(502).send({
+          error: "macro_service_down",
+          message: snap.error ?? "macro.ts9.tools health check failed",
+          macro_service: snap,
+        });
+      }
+      return {
+        release: "macro-service",
+        status: snap.status,
+        latency_ms: snap.latency_ms,
+        macro_service: snap,
+      };
     }
     if (!RELEASES[release]) return reply.code(404).send({ error: "unknown_release" });
     if (release === "fomc") {
