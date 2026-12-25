@@ -6,16 +6,13 @@ import { ZONE, atNewYork } from "./domain.js";
 import { listIngestErrorDetails } from "./ingest.js";
 import { getMacroMonitorSnapshot } from "./macro-monitor.js";
 import {
-  getFomc,
-  getFomcMinutes,
-  getPrint,
+  isEntryCaptured,
   listCalendar,
   listConsensusForEntries,
   listOpsAlerts,
   resolveOpsAlert,
   upsertOpsAlert,
   type OpsAlertRecord,
-  type StoredCalendarEntry,
 } from "./store.js";
 
 const TIER1_RELEASES = new Set(["cpi", "jobs", "pce", "gdp", "retail", "ppi"]);
@@ -48,6 +45,20 @@ export async function evaluateOpsAlerts(
   const activeLateKeys = new Set<string>();
   const activeMissingKeys = new Set<string>();
 
+  const fireAlert = async (alertKey: string, severity: OpsAlertRecord["severity"], area: string, message: string) => {
+    const alert = await upsertOpsAlert(db, {
+      id: randomUUID(),
+      alert_key: alertKey,
+      severity,
+      area,
+      message,
+    });
+    if (alert.newlyFired) {
+      fired.push(alert.record);
+      await dispatchOpsWebhook(config.opsWebhookUrl, alert.record, options?.fetchImpl);
+    }
+  };
+
   for (const entry of entries) {
     const scheduled = atNewYork(entry.date, entry.time);
     const msSince = nowMs - scheduled.toUTC().toMillis();
@@ -55,21 +66,16 @@ export async function evaluateOpsAlerts(
     // 1. Late / missed release check (T+5m .. T+6h)
     const lateKey = `late_release:${entry.release}:${entry.period}`;
     if (msSince >= 5 * 60_000 && msSince <= 6 * 60 * 60_000) {
-      const captured = await isCaptured(db, entry);
+      const captured = await isEntryCaptured(db, entry);
       if (!captured) {
         activeLateKeys.add(lateKey);
         const minsLate = Math.round(msSince / 60_000);
-        const alert = await upsertOpsAlert(db, {
-          id: randomUUID(),
-          alert_key: lateKey,
-          severity: "critical",
-          area: entry.release,
-          message: `${entry.name} (${entry.period}) still not captured ${minsLate}m after scheduled ${entry.time} ET release.`,
-        });
-        if (alert.newlyFired) {
-          fired.push(alert.record);
-          await dispatchOpsWebhook(config.opsWebhookUrl, alert.record, options?.fetchImpl);
-        }
+        await fireAlert(
+          lateKey,
+          "critical",
+          entry.release,
+          `${entry.name} (${entry.period}) still not captured ${minsLate}m after scheduled ${entry.time} ET release.`,
+        );
       } else {
         if (await resolveOpsAlert(db, lateKey)) resolved.push(lateKey);
       }
@@ -83,17 +89,12 @@ export async function evaluateOpsAlerts(
       if (!hasConsensus) {
         activeMissingKeys.add(missingKey);
         const minsUntil = Math.max(1, Math.round(-msSince / 60_000));
-        const alert = await upsertOpsAlert(db, {
-          id: randomUUID(),
-          alert_key: missingKey,
-          severity: "warning",
-          area: entry.release,
-          message: `No consensus or nowcast cached for Tier-1 release ${entry.name} (${entry.period}) with ${minsUntil}m until ${entry.time} ET.`,
-        });
-        if (alert.newlyFired) {
-          fired.push(alert.record);
-          await dispatchOpsWebhook(config.opsWebhookUrl, alert.record, options?.fetchImpl);
-        }
+        await fireAlert(
+          missingKey,
+          "warning",
+          entry.release,
+          `No consensus or nowcast cached for Tier-1 release ${entry.name} (${entry.period}) with ${minsUntil}m until ${entry.time} ET.`,
+        );
       } else {
         if (await resolveOpsAlert(db, missingKey)) resolved.push(missingKey);
       }
@@ -106,17 +107,7 @@ export async function evaluateOpsAlerts(
     const errKey = `ingest_error:${err.key}`;
     activeErrorKeys.add(errKey);
     if (err.count < 3) continue;
-    const alert = await upsertOpsAlert(db, {
-      id: randomUUID(),
-      alert_key: errKey,
-      severity: "warning",
-      area: err.key,
-      message: `Repeated ingest failure (${err.count}x) for ${err.key}: ${err.message}`,
-    });
-    if (alert.newlyFired) {
-      fired.push(alert.record);
-      await dispatchOpsWebhook(config.opsWebhookUrl, alert.record, options?.fetchImpl);
-    }
+    await fireAlert(errKey, "warning", err.key, `Repeated ingest failure (${err.count}x) for ${err.key}: ${err.message}`);
   }
 
   // 4. External Corporate Filings service (macro.ts9.tools) monitor alerts (>= 3 consecutive checks)
@@ -128,43 +119,23 @@ export async function evaluateOpsAlerts(
     for (const issue of macroSnap.issues) {
       activeMacroKeys.add(issue.key);
       if (issue.consecutive < 3) continue;
-      const alert = await upsertOpsAlert(db, {
-        id: randomUUID(),
-        alert_key: issue.key,
-        severity: issue.severity,
-        area: `macro:${issue.lane}`,
-        message: issue.message,
-      });
-      if (alert.newlyFired) {
-        fired.push(alert.record);
-        await dispatchOpsWebhook(config.opsWebhookUrl, alert.record, options?.fetchImpl);
-      }
+      await fireAlert(issue.key, issue.severity, `macro:${issue.lane}`, issue.message);
     }
   }
 
   const openAlerts = await listOpsAlerts(db, { activeOnly: true, limit: 100 });
   for (const open of openAlerts) {
-    if (open.alert_key.startsWith("ingest_error:") && !activeErrorKeys.has(open.alert_key)) {
-      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
-    } else if (open.alert_key.startsWith("missing_consensus:") && !activeMissingKeys.has(open.alert_key)) {
-      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
-    } else if (open.alert_key.startsWith("late_release:") && !activeLateKeys.has(open.alert_key)) {
-      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
-    } else if (open.alert_key.startsWith("macro_service:") && (macroSnap.checked_at || !macroSnap.configured) && !activeMacroKeys.has(open.alert_key)) {
-      if (await resolveOpsAlert(db, open.alert_key)) resolved.push(open.alert_key);
+    const stale =
+      (open.alert_key.startsWith("ingest_error:") && !activeErrorKeys.has(open.alert_key)) ||
+      (open.alert_key.startsWith("missing_consensus:") && !activeMissingKeys.has(open.alert_key)) ||
+      (open.alert_key.startsWith("late_release:") && !activeLateKeys.has(open.alert_key)) ||
+      (open.alert_key.startsWith("macro_service:") && (macroSnap.checked_at || !macroSnap.configured) && !activeMacroKeys.has(open.alert_key));
+    if (stale && (await resolveOpsAlert(db, open.alert_key))) {
+      resolved.push(open.alert_key);
     }
   }
 
   return { fired, resolved };
-}
-
-async function isCaptured(db: Db, entry: StoredCalendarEntry): Promise<boolean> {
-  if (entry.release === "fomc") return Boolean(await getFomc(db, entry.date));
-  if (entry.release === "fomc_minutes") return Boolean(await getFomcMinutes(db, entry.period));
-  const print = await getPrint(db, entry.release, entry.period);
-  if (!print || print.source === "seed") return false;
-  if (entry.estimate && print.estimate !== entry.estimate) return false;
-  return true;
 }
 
 async function dispatchOpsWebhook(

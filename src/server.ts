@@ -225,7 +225,7 @@ export function buildServer(db: Db): FastifyInstance {
         action: "Verify DATABASE_URL and Postgres service availability.",
       });
     }
-    if (config.apiKey === "") {
+    if (config.apiKey === "" && config.adminApiKey === "") {
       issues.push({
         severity: "warning",
         area: "auth",
@@ -635,10 +635,11 @@ export function buildServer(db: Db): FastifyInstance {
     } catch (error) {
       return reply.code(400).send({ error: "invalid_url", message: error instanceof Error ? error.message : "invalid url" });
     }
-    const format: WebhookFormat = body.format === undefined ? "json" : isValidWebhookFormat(body.format) ? body.format : ("invalid" as WebhookFormat);
-    if (!isValidWebhookFormat(format)) {
+    const rawFormat = body.format === undefined ? "json" : body.format;
+    if (!isValidWebhookFormat(rawFormat)) {
       return reply.code(400).send({ error: "invalid_format", message: "format must be json, discord, slack, or telegram" });
     }
+    const format: WebhookFormat = rawFormat;
     const filters = sanitizeWebhookFilter(body.filters);
     const metadata = body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata) ? body.metadata : {};
 
@@ -1040,15 +1041,14 @@ async function attemptDelivery(
       lastError = error instanceof Error ? error.message : String(error);
     }
 
-    await updateWebhookDelivery(db, deliveryId, {
-      status: i < delays.length ? "pending" : "failed",
-      attempts,
-      http_status: lastStatus,
-      last_error: lastError,
-      next_retry_at: i < delays.length ? new Date(Date.now() + delays[i]).toISOString() : null,
-    });
-
     if (i < delays.length) {
+      await updateWebhookDelivery(db, deliveryId, {
+        status: "pending",
+        attempts,
+        http_status: lastStatus,
+        last_error: lastError,
+        next_retry_at: new Date(Date.now() + delays[i]).toISOString(),
+      });
       await new Promise((resolve) => setTimeout(resolve, delays[i]));
     }
   }
@@ -1112,10 +1112,29 @@ export async function assertPublicHttps(raw: string): Promise<URL> {
 }
 
 function isPrivateAddress(ip: string): boolean {
-  const normalized = ip.toLowerCase();
-  if (normalized === "::1" || normalized.startsWith("fc") || normalized.startsWith("fd") || normalized.startsWith("fe80:")) return true;
+  let normalized = ip.toLowerCase().replace(/^\[|\]$/g, "");
+  if (normalized === "::" || normalized === "::1" || normalized.startsWith("fc") || normalized.startsWith("fd") || normalized.startsWith("fe80:")) {
+    return true;
+  }
+  // Unwrap IPv4-mapped IPv6 addresses (dotted "::ffff:127.0.0.1" or hex "::ffff:7f00:1")
+  if (normalized.startsWith("::ffff:")) {
+    const rest = normalized.slice(7);
+    if (rest.includes(".")) {
+      normalized = rest;
+    } else {
+      const parts = rest.split(":");
+      if (parts.length === 2) {
+        const hi = parseInt(parts[0], 16);
+        const lo = parseInt(parts[1], 16);
+        if (Number.isFinite(hi) && Number.isFinite(lo)) {
+          normalized = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        }
+      }
+    }
+  }
   if (!normalized.includes(".")) return false;
   const [a, b] = normalized.split(".").map(Number);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return true;
   if (a === 10 || a === 127 || a === 0) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;

@@ -25,7 +25,7 @@ import {
 import { pollMacroMonitor } from "./macro-monitor.js";
 import { evaluateOpsAlerts } from "./ops-alerts.js";
 import { processDueWebhookRetries } from "./server.js";
-import { getFomc, getFomcMinutes, getPrint, listCalendar, listFredSnapshotMeta, type StoredCalendarEntry } from "./store.js";
+import { isEntryCaptured, listCalendar, listFredSnapshotMeta, type StoredCalendarEntry } from "./store.js";
 
 const PRE_WINDOW_MS = 2_000;
 const BURST_DURATION_MS = 60_000;
@@ -113,8 +113,8 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
   let todayEntries: StoredCalendarEntry[] = [];
 
   state.running = true;
-  state.inFlight.clear();
-  const inFlight = state.inFlight;
+  const inFlight = new Set<string>();
+  state.inFlight = inFlight;
   const nextPollAt = new Map<string, number>();
   const prefetchedSlots = new Set<string>();
   let lastLiquidityH41TriggerMs = 0;
@@ -423,25 +423,8 @@ export function startScheduler(db: Db, config: AppConfig): () => void {
     if (timer) clearTimeout(timer);
     clearReconcileTimers();
     state.activeSnipers.clear();
-    state.inFlight.clear();
+    if (state.inFlight === inFlight) state.inFlight = new Set<string>();
   };
-}
-
-async function isEntryCaptured(db: Db, entry: StoredCalendarEntry): Promise<boolean> {
-  if (entry.release === "fomc") {
-    const existing = await getFomc(db, entry.date);
-    if (!existing) return false;
-    const isSep = entry.estimate === "sep";
-    return !isSep || existing.sep != null;
-  }
-  if (entry.release === "fomc_minutes") {
-    const existing = await getFomcMinutes(db, entry.period);
-    return Boolean(existing);
-  }
-  const existing = await getPrint(db, entry.release, entry.period);
-  if (!existing || existing.source === "seed") return false;
-  if (entry.estimate && existing.estimate !== entry.estimate) return false;
-  return true;
 }
 
 async function runEntryPoll(

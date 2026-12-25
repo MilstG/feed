@@ -7,7 +7,6 @@
 interface CacheEntry {
   etag?: string;
   lastModified?: string;
-  updatedAt: number;
 }
 
 const MAX_ENTRIES = 256;
@@ -30,7 +29,7 @@ export function rememberValidators(url: string, headers: Headers): void {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);
   }
-  cache.set(url, { etag, lastModified, updatedAt: Date.now() });
+  cache.set(url, { etag, lastModified });
 }
 
 export function clearHttpCache(url?: string): void {

@@ -43,26 +43,6 @@ export function parseBlsResponse(payload: unknown): Observation[] {
   return observations;
 }
 
-export function blsCalculations(payload: unknown): Map<string, { mom?: number; yoy?: number; diff?: number }> {
-  const root = payload as { Results?: { series?: Array<{ seriesID?: string; data?: BlsPoint[] }> } };
-  const map = new Map<string, { mom?: number; yoy?: number; diff?: number }>();
-  for (const item of root.Results?.series ?? []) {
-    for (const point of item.data ?? []) {
-      if (!point.year || !point.period || !point.calculations) continue;
-      const period = blsPeriod(point.year, point.period);
-      if (!period) continue;
-      const pct = point.calculations.pct_changes ?? {};
-      const net = point.calculations.net_changes ?? {};
-      const mom = numberOrUndefined(pct["1"]);
-      const yoy = numberOrUndefined(pct["12"] ?? pct["3"]);
-      const diff = numberOrUndefined(net["1"]);
-      if (mom == null && yoy == null && diff == null) continue;
-      map.set(`${item.seriesID}:${period}`, { mom, yoy, diff });
-    }
-  }
-  return map;
-}
-
 function blsPeriod(year: string, period: string): string | null {
   if (/^M(0[1-9]|1[0-2])$/.test(period)) return `${year}-${period.slice(1)}`;
   if (/^Q0[1-4]$/.test(period)) return `${year}-Q${Number(period.slice(1))}`;
@@ -192,8 +172,8 @@ interface BeaRow {
 export function parseBeaResponse(payload: unknown): BeaRow[] {
   const root = payload as { BEAAPI?: { Results?: { Data?: BeaRow[] } | BeaRow[]; Error?: { ErrorDetail?: string } } };
   const results = root.BEAAPI?.Results;
-  if (!results || Array.isArray(results)) return Array.isArray(results) ? results : [];
-  return results.Data ?? [];
+  if (!results) return [];
+  return Array.isArray(results) ? results : (results.Data ?? []);
 }
 
 function beaPeriod(time: string): string | null {

@@ -431,6 +431,7 @@ export async function fetchFredSeriesObservations(
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (res.status === 429 || res.status >= 500) {
+          await res.body?.cancel().catch(() => undefined);
           lastError = new Error(`FRED HTTP ${res.status} for ${seriesId}`);
           continue;
         }

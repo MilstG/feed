@@ -295,7 +295,7 @@ export function evaluateMacroHealthPayload(
     },
   ];
 
-  const hasDown = !raw.ok || lanes.some((l) => l.status === "down");
+  const hasDown = raw.ok === false || lanes.some((l) => l.status === "down");
   const hasDegraded = lanes.some((l) => l.status === "degraded" || l.status === "paused");
   const overall: MacroMonitorSnapshot["status"] = hasDown ? "down" : hasDegraded ? "degraded" : "ok";
 
@@ -317,6 +317,29 @@ export function evaluateMacroHealthPayload(
   };
 }
 
+function emptyMacroSnapshot(
+  configured: boolean,
+  url: string | null,
+  status: "unconfigured" | "unknown",
+): MacroMonitorSnapshot {
+  return {
+    configured,
+    url,
+    status,
+    checked_at: null,
+    latency_ms: null,
+    http_status: null,
+    error: null,
+    consecutive_failures: 0,
+    version: null,
+    uptime_seconds: null,
+    rss_mb: null,
+    ingest_enabled: null,
+    lanes: [],
+    issues: [],
+  };
+}
+
 export async function pollMacroMonitor(
   config: Pick<AppConfig, "macroFilingsUrl">,
   options?: { fetchImpl?: typeof fetch; nowMs?: number },
@@ -324,22 +347,7 @@ export async function pollMacroMonitor(
   const url = (config.macroFilingsUrl?.trim() ?? "").replace(/\/+$/, "");
   if (!url) {
     issueStreaks.clear();
-    latestSnapshot = {
-      configured: false,
-      url: null,
-      status: "unconfigured",
-      checked_at: null,
-      latency_ms: null,
-      http_status: null,
-      error: null,
-      consecutive_failures: 0,
-      version: null,
-      uptime_seconds: null,
-      rss_mb: null,
-      ingest_enabled: null,
-      lanes: [],
-      issues: [],
-    };
+    latestSnapshot = emptyMacroSnapshot(false, null, "unconfigured");
     return latestSnapshot;
   }
 
@@ -412,41 +420,9 @@ function recordDown(
 
 export function getMacroMonitorSnapshot(config?: Pick<AppConfig, "macroFilingsUrl">): MacroMonitorSnapshot {
   const url = (config?.macroFilingsUrl?.trim() ?? latestSnapshot?.url ?? "").replace(/\/+$/, "");
-  if (!url) {
-    return {
-      configured: false,
-      url: null,
-      status: "unconfigured",
-      checked_at: null,
-      latency_ms: null,
-      http_status: null,
-      error: null,
-      consecutive_failures: 0,
-      version: null,
-      uptime_seconds: null,
-      rss_mb: null,
-      ingest_enabled: null,
-      lanes: [],
-      issues: [],
-    };
-  }
+  if (!url) return emptyMacroSnapshot(false, null, "unconfigured");
   if (latestSnapshot && latestSnapshot.url === url) return latestSnapshot;
-  return {
-    configured: true,
-    url,
-    status: "unknown",
-    checked_at: null,
-    latency_ms: null,
-    http_status: null,
-    error: null,
-    consecutive_failures: 0,
-    version: null,
-    uptime_seconds: null,
-    rss_mb: null,
-    ingest_enabled: null,
-    lanes: [],
-    issues: [],
-  };
+  return emptyMacroSnapshot(true, url, "unknown");
 }
 
 export function resetMacroMonitorState(): void {

@@ -2,7 +2,7 @@ import type { FeedEvent } from "./events.js";
 
 export type WebhookFormat = "json" | "discord" | "slack" | "telegram";
 
-export const VALID_WEBHOOK_FORMATS: WebhookFormat[] = ["json", "discord", "slack", "telegram"];
+const VALID_WEBHOOK_FORMATS: WebhookFormat[] = ["json", "discord", "slack", "telegram"];
 
 export interface WebhookFilter {
   releases?: string[];
@@ -15,25 +15,27 @@ export function isValidWebhookFormat(value: unknown): value is WebhookFormat {
   return typeof value === "string" && (VALID_WEBHOOK_FORMATS as string[]).includes(value);
 }
 
+function sanitizeStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const clean = value
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+  return clean.length ? [...new Set(clean)] : undefined;
+}
+
 export function sanitizeWebhookFilter(raw: unknown): WebhookFilter {
   if (!raw || typeof raw !== "object") return {};
   const input = raw as Record<string, unknown>;
   const filter: WebhookFilter = {};
-  if (Array.isArray(input.releases)) {
-    const clean = input.releases.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
-    if (clean.length) filter.releases = [...new Set(clean)];
-  }
-  if (Array.isArray(input.event_types)) {
-    const clean = input.event_types.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
-    if (clean.length) filter.event_types = [...new Set(clean)];
-  }
+  const releases = sanitizeStringList(input.releases);
+  if (releases) filter.releases = releases;
+  const eventTypes = sanitizeStringList(input.event_types);
+  if (eventTypes) filter.event_types = eventTypes;
   if (typeof input.min_surprise_abs === "number" && Number.isFinite(input.min_surprise_abs) && input.min_surprise_abs >= 0) {
     filter.min_surprise_abs = input.min_surprise_abs;
   }
-  if (Array.isArray(input.speakers)) {
-    const clean = input.speakers.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
-    if (clean.length) filter.speakers = [...new Set(clean)];
-  }
+  const speakers = sanitizeStringList(input.speakers);
+  if (speakers) filter.speakers = speakers;
   return filter;
 }
 
@@ -247,7 +249,8 @@ export function formatWebhookPayload(
   }
 
   // Telegram Bot API sendMessage payload
-  const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const escapeHtml = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   const lines = [`<b>${escapeHtml(title)}</b>`];
   for (const f of fields) {
     lines.push(`• <b>${escapeHtml(f.name)}:</b> ${escapeHtml(f.value.replace(/\*\*/g, ""))}`);

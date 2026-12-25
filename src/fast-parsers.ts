@@ -84,7 +84,7 @@ function parseCpiRelease(text: string): Actuals | null {
       text,
     );
   if (headMm) {
-    const val = /unchanged/i.test(headMm[1]) ? 0 : signedChange(headMm[1], headMm[2] ?? "");
+    const val = signedChange(headMm[1], headMm[2] ?? "");
     if (val != null) values.headline_mm = val;
   }
 
@@ -94,7 +94,7 @@ function parseCpiRelease(text: string): Actuals | null {
       text,
     );
   if (headYy) {
-    const val = /unchanged/i.test(headYy[1]) ? 0 : signedChange(headYy[1], headYy[2] ?? "");
+    const val = signedChange(headYy[1], headYy[2] ?? "");
     if (val != null) values.headline_yy = val;
   }
 
@@ -104,7 +104,7 @@ function parseCpiRelease(text: string): Actuals | null {
       text,
     );
   if (coreMm) {
-    const val = /unchanged/i.test(coreMm[1]) ? 0 : signedChange(coreMm[1], coreMm[2] ?? "");
+    const val = signedChange(coreMm[1], coreMm[2] ?? "");
     if (val != null) values.core_mm = val;
   }
 
@@ -117,7 +117,7 @@ function parseCpiRelease(text: string): Actuals | null {
       text,
     );
   if (coreYy) {
-    const val = /unchanged/i.test(coreYy[1]) ? 0 : signedChange(coreYy[1], coreYy[2] ?? "");
+    const val = signedChange(coreYy[1], coreYy[2] ?? "");
     if (val != null) values.core_yy = val;
   }
 
@@ -167,7 +167,7 @@ function parseJobsRelease(text: string): Actuals | null {
       text,
     );
   if (aheMm) {
-    const val = /unchanged/i.test(aheMm[1]) ? 0 : signedChange(aheMm[1], aheMm[2] ?? "");
+    const val = signedChange(aheMm[1], aheMm[2] ?? "");
     if (val != null) values.ahe_mm = val;
   }
 
@@ -200,7 +200,7 @@ function parsePpiRelease(text: string): Actuals | null {
       text,
     );
   if (fdMm) {
-    const val = /unchanged/i.test(fdMm[1]) ? 0 : signedChange(fdMm[1], fdMm[2] ?? "");
+    const val = signedChange(fdMm[1], fdMm[2] ?? "");
     if (val != null) values.final_demand_mm = val;
   }
 
@@ -209,7 +209,7 @@ function parsePpiRelease(text: string): Actuals | null {
       text,
     );
   if (fdYy) {
-    const val = /unchanged/i.test(fdYy[1]) ? 0 : signedChange(fdYy[1], fdYy[2] ?? "");
+    const val = signedChange(fdYy[1], fdYy[2] ?? "");
     if (val != null) values.final_demand_yy = val;
   }
 
@@ -218,7 +218,7 @@ function parsePpiRelease(text: string): Actuals | null {
       text,
     );
   if (coreMm) {
-    const val = /unchanged/i.test(coreMm[1]) ? 0 : signedChange(coreMm[1], coreMm[2] ?? "");
+    const val = signedChange(coreMm[1], coreMm[2] ?? "");
     if (val != null) values.core_mm = val;
   }
 

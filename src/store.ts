@@ -228,12 +228,13 @@ interface HistoryRow extends Actuals {
 
 export async function replaceHistory(db: Db, release: string, rows: HistoryRow[], source = "official"): Promise<void> {
   const ordered = [...rows].sort((a, b) => comparePeriods(a.period, b.period));
+  const byPeriod = new Map(ordered.map((r) => [r.period, r]));
   const definition = RELEASES[release];
   if (!definition) return;
   await db.tx(async (query) => {
     for (const row of ordered) {
       const priorPeriod = previousPeriod(row.period);
-      const priorRow = priorPeriod ? ordered.find((candidate) => candidate.period === priorPeriod) : undefined;
+      const priorRow = priorPeriod ? byPeriod.get(priorPeriod) : undefined;
       await writePrint(query, release, definition, row, priorRow?.values ?? {}, source);
     }
   });
@@ -425,28 +426,16 @@ export async function applyConsensus(
   source = "trading-economics",
 ): Promise<void> {
   for (const point of points) {
-    if (source === "nowcast") {
-      await db.query(
-        `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
-         values ($1, $2, $3, $4, $5, now())
-         on conflict (release_id, period, metric) do update set
-           value = excluded.value,
-           source = excluded.source,
-           updated_at = now()
-         where consensus_cache.source = 'nowcast'`,
-        [point.release, point.period, point.metric, point.consensus, source],
-      );
-    } else {
-      await db.query(
-        `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
-         values ($1, $2, $3, $4, $5, now())
-         on conflict (release_id, period, metric) do update set
-           value = excluded.value,
-           source = excluded.source,
-           updated_at = now()`,
-        [point.release, point.period, point.metric, point.consensus, source],
-      );
-    }
+    const conflictGuard = source === "nowcast" ? "\n         where consensus_cache.source = 'nowcast'" : "";
+    await db.query(
+      `insert into consensus_cache (release_id, period, metric, value, source, updated_at)
+       values ($1, $2, $3, $4, $5, now())
+       on conflict (release_id, period, metric) do update set
+         value = excluded.value,
+         source = excluded.source,
+         updated_at = now()${conflictGuard}`,
+      [point.release, point.period, point.metric, point.consensus, source],
+    );
     const override = await db.query(
       "select 1 from consensus_overrides where release_id = $1 and period = $2 and metric = $3",
       [point.release, point.period, point.metric],
@@ -871,8 +860,19 @@ export async function deleteWebhook(db: Db, id: string): Promise<boolean> {
   return rows.length > 0;
 }
 
-export async function dueCalendar(db: Db, fromDate: string, toDate: string): Promise<StoredCalendarEntry[]> {
-  return listCalendar(db, fromDate, toDate);
+export async function isEntryCaptured(db: Db, entry: StoredCalendarEntry): Promise<boolean> {
+  if (entry.release === "fomc") {
+    const existing = await getFomc(db, entry.date);
+    if (!existing) return false;
+    return entry.estimate !== "sep" || existing.sep != null;
+  }
+  if (entry.release === "fomc_minutes") {
+    return Boolean(await getFomcMinutes(db, entry.period));
+  }
+  const existing = await getPrint(db, entry.release, entry.period);
+  if (!existing || existing.source === "seed") return false;
+  if (entry.estimate && existing.estimate !== entry.estimate) return false;
+  return true;
 }
 
 // --- FOMC Minutes ---
