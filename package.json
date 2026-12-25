@@ -13,8 +13,7 @@
     "dev": "tsx src/index.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "generate-keys": "node scripts/generate-keys.mjs",
-    "build-history": "npm run build && node scripts/build-history.mjs"
+    "generate-keys": "node scripts/generate-keys.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.3.14",

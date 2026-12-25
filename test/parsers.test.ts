@@ -22,7 +22,6 @@ import {
   parseRetailSchedule,
   parseSepTable,
   fredActuals,
-  parseFredCsv,
 } from "../src/parsers.js";
 
 describe("BLS", () => {
@@ -341,13 +340,3 @@ function levels(period: string, total: number, autos: number, building: number, 
     row("722", food),
   ];
 }
-
-describe("parseFredCsv", () => {
-  it("reads dated rows and skips blanks and missing values", () => {
-    const csv = "observation_date,ICSA\n2026-11-28,201000\n2026-12-05,.\n2026-12-12,\n\n2026-12-19,193000\n";
-    expect(parseFredCsv(csv)).toEqual([
-      { date: "2026-11-28", value: 201000 },
-      { date: "2026-12-19", value: 193000 },
-    ]);
-  });
-});

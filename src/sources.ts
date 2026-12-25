@@ -1,12 +1,11 @@
 import { execFile } from "node:child_process";
 import { fomcMinutesReleaseDate } from "./fed-extra.js";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { AppConfig } from "./config.js";
 import { redact } from "./config.js";
-import { appRoot } from "./db.js";
 import { atNewYork } from "./domain.js";
 import { parseBlsNewsRelease, parseFedMonetaryRss } from "./fast-parsers.js";
 import { extractFomcStatementText } from "./fomc-diff.js";
@@ -30,7 +29,6 @@ import {
   parseSepTable,
   type Actuals,
   type CalendarEntry,
-  type FredPoint,
 } from "./parsers.js";
 import type { FomcRecord } from "./store.js";
 
@@ -50,8 +48,6 @@ const BLS_SERIES: Record<string, string[]> = {
   eci: ["CIS1010000000000Q", "CIS1020000000000Q", "CIU1010000000000A"],
 };
 
-export const HISTORY_YEARS = 10;
-
 const BLS_NEWS_SLUGS: Record<string, string> = {
   cpi: "cpi",
   jobs: "empsit",
@@ -60,9 +56,9 @@ const BLS_NEWS_SLUGS: Record<string, string> = {
   eci: "eci",
 };
 
-export const FRED_SERIES: Record<
+const FRED_SERIES: Record<
   string,
-  Array<{ metric: string; id: string; transform: "level" | "mom" | "yoy" | "diff"; frequency: "monthly" | "weekly" | "quarterly"; digits?: number; shiftDays?: number }>
+  Array<{ metric: string; id: string; transform: "level" | "mom" | "yoy" | "diff"; frequency: "monthly" | "weekly" | "quarterly"; digits?: number }>
 > = {
   cpi: [
     { metric: "headline_mm", id: "CPIAUCSL", transform: "mom", frequency: "monthly" },
@@ -78,7 +74,7 @@ export const FRED_SERIES: Record<
   ],
   claims: [
     { metric: "initial", id: "ICSA", transform: "level", frequency: "weekly", digits: 0 },
-    { metric: "continuing", id: "CCSA", transform: "level", frequency: "weekly", digits: 0, shiftDays: 7 },
+    { metric: "continuing", id: "CCSA", transform: "level", frequency: "weekly", digits: 0 },
   ],
   retail: [
     { metric: "headline_mm", id: "RSAFS", transform: "mom", frequency: "monthly" },
@@ -271,52 +267,36 @@ export async function raceReleaseForPeriod(
 export async function fetchFredBackup(release: string, config: AppConfig): Promise<SourceBundle | null> {
   const specs = FRED_SERIES[release];
   if (!specs || !config.fredApiKey) return null;
-  const start = `${new Date().getFullYear() - HISTORY_YEARS - 2}-01-01`;
-  const series = new Map<string, FredPoint[]>();
+  const uniqueSeries = [...new Set(specs.map((spec) => spec.id))];
+  const seriesData = new Map<string, ReturnType<typeof parseFredObservations>>();
   await Promise.all(
-    [...new Set(specs.map((spec) => spec.id))].map(async (id) => {
-      const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${id}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&sort_order=asc&observation_start=${start}`;
-      series.set(id, parseFredObservations(await getJson(url, undefined, true)));
+    uniqueSeries.map(async (id) => {
+      const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${id}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&sort_order=asc`;
+      const payload = await getJson(url, undefined, true);
+      seriesData.set(id, parseFredObservations(payload));
     }),
   );
-  return { actuals: fredHistory(release, series), source: "fred", sourceUrl: "https://fred.stlouisfed.org/" };
-}
-
-export function fredHistory(release: string, series: Map<string, FredPoint[]>): Actuals[] {
-  const floor = `${new Date().getFullYear() - HISTORY_YEARS + 1}`;
   const merged = new Map<string, Actuals>();
-  for (const spec of FRED_SERIES[release] ?? []) {
-    let points = series.get(spec.id) ?? [];
-    if (spec.shiftDays) points = points.map((point) => ({ ...point, date: shiftDate(point.date, spec.shiftDays!) }));
-    const rows = fredActuals(points, spec.metric, spec.transform, spec.frequency, spec.digits ?? 1);
+  for (const spec of specs) {
+    const rows = fredActuals(seriesData.get(spec.id) ?? [], spec.metric, spec.transform, spec.frequency, spec.digits ?? 1);
     for (const row of rows) {
-      if (row.period < floor) continue;
       const current = merged.get(row.period) ?? { period: row.period, values: {} };
       Object.assign(current.values, row.values);
       merged.set(row.period, current);
     }
   }
-  return [...merged.values()];
-}
-
-let bundled: Promise<Record<string, Actuals[]>> | undefined;
-
-export async function bundledHistory(release: string): Promise<Actuals[]> {
-  bundled ??= readFile(join(appRoot(), "data", "history.json"), "utf8")
-    .then((text) => (JSON.parse(text) as { releases: Record<string, Actuals[]> }).releases)
-    .catch(() => ({}));
-  return (await bundled)[release] ?? [];
-}
-
-function shiftDate(date: string, days: number): string {
-  return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+  return {
+    actuals: [...merged.values()],
+    source: "fred",
+    sourceUrl: "https://fred.stlouisfed.org/",
+  };
 }
 
 async function fetchBls(release: string, config: AppConfig): Promise<SourceBundle> {
   const year = new Date().getFullYear();
   const body: Record<string, unknown> = {
     seriesid: BLS_SERIES[release],
-    startyear: String(year - HISTORY_YEARS + 1),
+    startyear: String(year - 2),
     endyear: String(year),
   };
   if (config.blsApiKey) body.registrationkey = config.blsApiKey;
