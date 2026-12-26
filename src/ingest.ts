@@ -160,7 +160,7 @@ export async function backfillAll(db: Db, config: AppConfig, provider: Consensus
   await pollTreasuryAuctions(db, false).catch((error: unknown) => {
     recordIngestError("treasury", error);
   });
-  await pollMarketRates(db, config).catch((error: unknown) => {
+  await pollMarketRates(db, config, { history: true }).catch((error: unknown) => {
     recordIngestError("rates", error);
   });
 
@@ -247,7 +247,7 @@ export async function ingestRelease(
     bundle = raced.bundle;
     needsReconcile = raced.needsReconcile;
   } else {
-    bundle = await loadBundle(release, config);
+    bundle = await loadBundle(release, config, { backfill: mode === "backfill" });
   }
 
   const rows = bundle.actuals.map((row) => ({
@@ -422,8 +422,12 @@ export async function pollTreasuryAuctions(
   return result;
 }
 
-export async function pollMarketRates(db: Db, config: AppConfig): Promise<{ count: number }> {
-  const rates = await fetchMarketRates(config);
+export async function pollMarketRates(
+  db: Db,
+  config: AppConfig,
+  options?: { history?: boolean },
+): Promise<{ count: number }> {
+  const rates = await fetchMarketRates(config, fetch, options);
   const count = await upsertMarketRates(db, rates);
   clearIngestError("rates");
   return { count };
@@ -543,9 +547,13 @@ async function emitFomcEvent(db: Db, decision: FomcRecord, created: boolean, sou
   });
 }
 
-async function loadBundle(release: string, config: AppConfig): Promise<SourceBundle> {
+async function loadBundle(
+  release: string,
+  config: AppConfig,
+  options?: { backfill?: boolean },
+): Promise<SourceBundle> {
   try {
-    const primary = await fetchPrimary(release, config);
+    const primary = await fetchPrimary(release, config, options);
     if (primary.actuals.length) return primary;
   } catch (error) {
     const backup = await fetchFredBackup(release, config).catch(() => null);
