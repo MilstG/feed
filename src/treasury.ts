@@ -154,8 +154,10 @@ export function parseTreasuryYieldCurveXml(xml: string): MarketRateRecord[] {
 export async function fetchMarketRates(
   config: Pick<AppConfig, "fredApiKey">,
   fetchImpl: typeof fetch = fetch,
+  options?: { history?: boolean },
 ): Promise<MarketRateRecord[]> {
   const results: MarketRateRecord[] = [];
+  const wantHistory = options?.history === true;
 
   // 1. Official free US Treasury daily yield curve XML (current year)
   const year = new Date().getUTCFullYear();
@@ -167,25 +169,28 @@ export async function fetchMarketRates(
     });
     if (res.ok) {
       const parsed = parseTreasuryYieldCurveXml(await res.text());
-      results.push(...parsed.slice(-100));
+      results.push(...(wantHistory ? parsed : parsed.slice(-100)));
     }
   } catch {
     // Fall through to FRED if configured
   }
 
-  // 2. FRED for 5Y5Y inflation breakeven (and backup yields if Treasury XML failed)
+  // 2. FRED for 5Y5Y inflation breakeven, deep history backfill (2000+), or backup yields if Treasury XML failed
   if (config.fredApiKey) {
-    const seriesToFetch = results.length > 0
+    const seriesToFetch = !wantHistory && results.length > 0
       ? (["breakeven_5y5y"] as const)
       : (Object.keys(RATE_SERIES_META) as Array<keyof typeof RATE_SERIES_META>);
 
     await Promise.allSettled(
       seriesToFetch.map(async (key) => {
         const meta = RATE_SERIES_META[key];
-        const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${meta.fredId}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&sort_order=desc&limit=20`;
+        const query = wantHistory
+          ? `series_id=${meta.fredId}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&observation_start=2000-01-01&sort_order=desc&limit=100000`
+          : `series_id=${meta.fredId}&api_key=${encodeURIComponent(config.fredApiKey)}&file_type=json&sort_order=desc&limit=20`;
+        const url = `https://api.stlouisfed.org/fred/series/observations?${query}`;
         const res = await fetchImpl(url, {
           headers: { "user-agent": USER_AGENT, accept: "application/json" },
-          signal: AbortSignal.timeout(12_000),
+          signal: AbortSignal.timeout(wantHistory ? 30_000 : 12_000),
         });
         if (!res.ok) return;
         const obs = parseFredObservations(await res.json());

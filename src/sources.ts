@@ -138,20 +138,37 @@ export interface RaceResult {
 
 const dolCache = { etag: "", lastModified: "" };
 
-export async function fetchPrimary(release: string, config: AppConfig): Promise<SourceBundle> {
+export async function fetchPrimary(
+  release: string,
+  config: AppConfig,
+  options?: { backfill?: boolean },
+): Promise<SourceBundle> {
+  const backfill = options?.backfill === true;
   switch (release) {
     case "cpi":
     case "jobs":
     case "ppi":
     case "jolts":
     case "eci":
-      return fetchBls(release, config);
+      return fetchBls(release, config, backfill);
     case "pce":
     case "gdp":
-      return fetchBea(release, config);
+      return fetchBea(release, config, backfill);
     case "retail":
       return fetchCensus(config);
     case "claims":
+      if (backfill && config.fredApiKey) {
+        const fred = await fetchFredBackup(release, config).catch(() => null);
+        if (fred && fred.actuals.length) {
+          fred.actuals = fred.actuals.map((row) => {
+            if (row.releasedAt || !/^\d{4}-\d{2}-\d{2}$/.test(row.period)) return row;
+            const [y, m, d] = row.period.split("-").map(Number);
+            const thuIso = new Date(Date.UTC(y, m - 1, d + 5)).toISOString().slice(0, 10);
+            return { ...row, releasedAt: atNewYork(thuIso, "08:30").toUTC().toISO() };
+          });
+          return fred;
+        }
+      }
       return fetchDol();
     case "ism_manufacturing":
     case "ism_services":
@@ -292,11 +309,12 @@ export async function fetchFredBackup(release: string, config: AppConfig): Promi
   };
 }
 
-async function fetchBls(release: string, config: AppConfig): Promise<SourceBundle> {
+async function fetchBls(release: string, config: AppConfig, backfill = false): Promise<SourceBundle> {
   const year = new Date().getFullYear();
+  const span = backfill ? (config.blsApiKey ? 19 : 9) : 2;
   const body: Record<string, unknown> = {
     seriesid: BLS_SERIES[release],
-    startyear: String(year - 2),
+    startyear: String(year - span),
     endyear: String(year),
   };
   if (config.blsApiKey) body.registrationkey = config.blsApiKey;
@@ -320,10 +338,11 @@ async function fetchBls(release: string, config: AppConfig): Promise<SourceBundl
   };
 }
 
-async function fetchBea(release: string, config: AppConfig): Promise<SourceBundle> {
+async function fetchBea(release: string, config: AppConfig, backfill = false): Promise<SourceBundle> {
   if (!config.beaApiKey) throw new Error("BEA_API_KEY is not set");
   const year = new Date().getFullYear();
-  const years = `${year - 2},${year - 1},${year}`;
+  const startYear = backfill ? year - 9 : year - 2;
+  const years = Array.from({ length: year - startYear + 1 }, (_, i) => startYear + i).join(",");
   const tables = release === "pce" ? ["T20807", "T20804", "T20805"] : ["T10101", "T20307"];
   const results = await Promise.all(
     tables.map(async (table) => {

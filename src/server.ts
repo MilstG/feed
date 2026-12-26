@@ -441,10 +441,11 @@ export function buildServer(db: Db): FastifyInstance {
 
   app.get("/briefing/week", async () => buildBriefing(db, "week"));
 
-  app.get("/treasury/auctions", async (request) => {
-    const query = request.query as { term?: string; limit?: string };
-    const limit = clampLimit(query.limit);
-    return { auctions: await listTreasuryAuctions(db, { term: query.term, limit }) };
+  app.get("/treasury/auctions", async (request, reply) => {
+    const query = request.query as { term?: string; limit?: string; since?: string };
+    if (query.since && !isIsoDate(query.since)) return reply.code(400).send({ error: "invalid_since" });
+    const limit = clampHistoryLimit(query.limit);
+    return { auctions: await listTreasuryAuctions(db, { term: query.term, limit, since: query.since }) };
   });
 
   app.get("/rates/latest", async () => ({
@@ -455,8 +456,10 @@ export function buildServer(db: Db): FastifyInstance {
   app.get("/rates/:series", async (request, reply) => {
     const { series } = request.params as { series: string };
     if (!RATE_SERIES_META[series]) return reply.code(404).send({ error: "unknown_series" });
-    const limit = clampLimit((request.query as { limit?: string }).limit);
-    return { series, meta: RATE_SERIES_META[series], observations: await listMarketRates(db, series, limit) };
+    const query = request.query as { limit?: string; since?: string };
+    if (query.since && !isIsoDate(query.since)) return reply.code(400).send({ error: "invalid_since" });
+    const limit = clampHistoryLimit(query.limit);
+    return { series, meta: RATE_SERIES_META[series], observations: await listMarketRates(db, series, limit, query.since) };
   });
 
   app.get("/housing", async (_request, reply) => {
@@ -522,8 +525,10 @@ export function buildServer(db: Db): FastifyInstance {
   app.get("/prints/:release", async (request, reply) => {
     const { release } = request.params as { release: string };
     if (!isPrintRelease(release)) return reply.code(404).send({ error: "unknown_release" });
-    const limit = clampLimit((request.query as { limit?: string }).limit);
-    return { release, prints: await listPrints(db, release, limit) };
+    const query = request.query as { limit?: string; since?: string };
+    if (query.since && !isIsoDate(query.since)) return reply.code(400).send({ error: "invalid_since" });
+    const limit = clampHistoryLimit(query.limit);
+    return { release, prints: await listPrints(db, release, limit, query.since) };
   });
 
   app.get("/prints/:release/:period", async (request, reply) => {
@@ -562,9 +567,11 @@ export function buildServer(db: Db): FastifyInstance {
     return decision;
   });
 
-  app.get("/fed/speeches", async (request) => {
-    const limit = clampLimit((request.query as { limit?: string }).limit);
-    return { speeches: await listFedSpeeches(db, limit) };
+  app.get("/fed/speeches", async (request, reply) => {
+    const query = request.query as { limit?: string; since?: string };
+    if (query.since && !isIsoDate(query.since)) return reply.code(400).send({ error: "invalid_since" });
+    const limit = clampHistoryLimit(query.limit);
+    return { speeches: await listFedSpeeches(db, limit, query.since) };
   });
 
   app.get("/stream", async (request, reply) => {
@@ -1177,6 +1184,12 @@ function clampLimit(value: string | undefined): number {
   const parsed = Number(value ?? 24);
   if (!Number.isFinite(parsed) || parsed < 1) return 24;
   return Math.min(100, Math.floor(parsed));
+}
+
+function clampHistoryLimit(value: string | undefined): number {
+  const parsed = Number(value ?? 24);
+  if (!Number.isFinite(parsed) || parsed < 1) return 24;
+  return Math.min(10000, Math.floor(parsed));
 }
 
 function flag(value: string): "configured" | "needs_key" {

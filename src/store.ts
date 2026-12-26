@@ -252,7 +252,7 @@ async function writePrint(
     `insert into release_prints (release_id, period, released_at, source, source_url, estimate, detail)
      values ($1, $2, $3, $4, $5, $6, $7::jsonb)
      on conflict (release_id, period) do update set
-       released_at = coalesce(excluded.released_at, release_prints.released_at),
+       released_at = coalesce(release_prints.released_at, excluded.released_at),
        source = excluded.source,
        source_url = coalesce(excluded.source_url, release_prints.source_url),
        estimate = coalesce(excluded.estimate, release_prints.estimate),
@@ -491,11 +491,30 @@ export async function getPrint(db: Db, release: string, period: string): Promise
   return readPrint(db.query.bind(db), release, period);
 }
 
-export async function listPrints(db: Db, release: string, limit: number): Promise<PrintRecord[]> {
-  const periods = await db.query<{ period: string }>(
-    "select period from release_prints where release_id = $1 order by period desc limit $2",
-    [release, limit],
-  );
+export async function listPrints(db: Db, release: string, limit: number, since?: string): Promise<PrintRecord[]> {
+  const clamped = Math.min(5000, Math.max(1, limit));
+  let periods: Array<{ period: string }>;
+  if (since) {
+    const sinceDay = since.slice(0, 10);
+    const sinceMonth = since.slice(0, 7);
+    const monthNum = Number(since.slice(5, 7));
+    const sinceQuarter = `${since.slice(0, 4)}-Q${Math.floor((Math.max(1, monthNum) - 1) / 3) + 1}`;
+    periods = await db.query<{ period: string }>(
+      `select period from release_prints
+       where release_id = $1 and (
+         (length(period) = 10 and period >= $2) or
+         (period like '____-Q_' and period >= $4) or
+         (length(period) = 7 and period not like '____-Q_' and period >= $3)
+       )
+       order by period desc limit $5`,
+      [release, sinceDay, sinceMonth, sinceQuarter, clamped],
+    );
+  } else {
+    periods = await db.query<{ period: string }>(
+      "select period from release_prints where release_id = $1 order by period desc limit $2",
+      [release, clamped],
+    );
+  }
   const prints: PrintRecord[] = [];
   for (const row of periods) {
     const print = await getPrint(db, release, row.period);
@@ -983,16 +1002,27 @@ export async function upsertFedSpeech(
   return { speech, created };
 }
 
-export async function listFedSpeeches(db: Db, limit = 20): Promise<FedSpeechRecord[]> {
-  const rows = await db.query<{
-    id: string;
-    published_at: string | Date;
-    speaker: string;
-    title: string;
-    location: string | null;
-    url: string;
-    captured_at: string | Date;
-  }>("select * from fed_speeches order by published_at desc limit $1", [limit]);
+export async function listFedSpeeches(db: Db, limit = 20, since?: string): Promise<FedSpeechRecord[]> {
+  const clamped = Math.min(1000, Math.max(1, limit));
+  const rows = since
+    ? await db.query<{
+        id: string;
+        published_at: string | Date;
+        speaker: string;
+        title: string;
+        location: string | null;
+        url: string;
+        captured_at: string | Date;
+      }>("select * from fed_speeches where published_at >= $1 order by published_at desc limit $2", [since, clamped])
+    : await db.query<{
+        id: string;
+        published_at: string | Date;
+        speaker: string;
+        title: string;
+        location: string | null;
+        url: string;
+        captured_at: string | Date;
+      }>("select * from fed_speeches order by published_at desc limit $1", [clamped]);
   return rows.map((row) => ({
     id: row.id,
     published_at: new Date(row.published_at).toISOString(),
@@ -1415,19 +1445,27 @@ export async function upsertTreasuryAuctions(
 
 export async function listTreasuryAuctions(
   db: Db,
-  options?: { term?: string; limit?: number },
+  options?: { term?: string; limit?: number; since?: string },
 ): Promise<TreasuryAuctionRecord[]> {
-  const limit = Math.min(100, Math.max(1, options?.limit ?? 20));
+  const limit = Math.min(5000, Math.max(1, options?.limit ?? 20));
   const term = options?.term?.trim();
-  const rows = term
-    ? await db.query<TreasuryAuctionRecord & { captured_at: string | Date }>(
-        "select * from treasury_auctions where lower(security_term) = lower($1) order by issue_date desc limit $2",
-        [term, limit],
-      )
-    : await db.query<TreasuryAuctionRecord & { captured_at: string | Date }>(
-        "select * from treasury_auctions order by issue_date desc limit $1",
-        [limit],
-      );
+  const since = options?.since?.trim();
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (term) {
+    params.push(term);
+    clauses.push(`lower(security_term) = lower($${params.length})`);
+  }
+  if (since) {
+    params.push(since);
+    clauses.push(`issue_date >= $${params.length}`);
+  }
+  params.push(limit);
+  const where = clauses.length ? `where ${clauses.join(" and ")} ` : "";
+  const rows = await db.query<TreasuryAuctionRecord & { captured_at: string | Date }>(
+    `select * from treasury_auctions ${where}order by issue_date desc limit $${params.length}`,
+    params,
+  );
   return rows.map((row) => {
     const rec: TreasuryAuctionRecord = {
       cusip: row.cusip,
@@ -1482,12 +1520,17 @@ export async function latestMarketRates(db: Db): Promise<MarketRateRecord[]> {
   }));
 }
 
-export async function listMarketRates(db: Db, series: string, limit = 30): Promise<MarketRateRecord[]> {
-  const clamped = Math.min(200, Math.max(1, limit));
-  const rows = await db.query<MarketRateRecord & { captured_at: string | Date }>(
-    "select obs_date, series, value, source, captured_at from market_rates where series = $1 order by obs_date desc limit $2",
-    [series, clamped],
-  );
+export async function listMarketRates(db: Db, series: string, limit = 30, since?: string): Promise<MarketRateRecord[]> {
+  const clamped = Math.min(10000, Math.max(1, limit));
+  const rows = since
+    ? await db.query<MarketRateRecord & { captured_at: string | Date }>(
+        "select obs_date, series, value, source, captured_at from market_rates where series = $1 and obs_date >= $2 order by obs_date desc limit $3",
+        [series, since, clamped],
+      )
+    : await db.query<MarketRateRecord & { captured_at: string | Date }>(
+        "select obs_date, series, value, source, captured_at from market_rates where series = $1 order by obs_date desc limit $2",
+        [series, clamped],
+      );
   return rows.map((row) => ({
     obs_date: row.obs_date,
     series: row.series,
