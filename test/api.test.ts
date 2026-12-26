@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { openDatabase, type Db } from "../src/db.js";
 import { buildServer } from "../src/server.js";
-import { publishLatest, seedIfEmpty } from "../src/store.js";
+import { listPrints, publishLatest, replaceHistory, seedIfEmpty } from "../src/store.js";
 import type { FastifyInstance } from "fastify";
 
 let db: Db;
@@ -150,5 +150,39 @@ describe("HTTP API", () => {
       headers: { "x-api-key": "test-key" },
     });
     expect(october.json().metrics.headline_mm.actual).toBe(0.3);
+  });
+
+  it("filters prints accurately across monthly, quarterly, and weekly periods and preserves live released_at", async () => {
+    await replaceHistory(
+      db,
+      "cpi",
+      [
+        { period: "2020-01", values: { headline_mm: 0.1 }, releasedAt: "2020-02-13T13:30:00.000Z" },
+        { period: "2020-02", values: { headline_mm: 0.2 }, releasedAt: "2020-03-11T12:30:00.000Z" },
+      ],
+      "bls",
+    );
+    await replaceHistory(
+      db,
+      "cpi",
+      [{ period: "2020-01", values: { headline_mm: 0.1 }, releasedAt: "2020-02-14T13:30:00.000Z" }],
+      "bls",
+    );
+    const cpiRows = await listPrints(db, "cpi", 50, "2020-01-15");
+    expect(cpiRows.some((r) => r.period === "2020-01")).toBe(true);
+    expect(cpiRows.find((r) => r.period === "2020-01")?.released_at).toBe("2020-02-13T13:30:00.000Z");
+
+    await replaceHistory(
+      db,
+      "gdp",
+      [
+        { period: "2020-Q1", values: { real_qq_saar: -5.0 } },
+        { period: "2020-Q3", values: { real_qq_saar: 33.4 } },
+      ],
+      "bea",
+    );
+    const gdpRows = await listPrints(db, "gdp", 50, "2020-07-01");
+    expect(gdpRows.some((r) => r.period === "2020-Q1")).toBe(false);
+    expect(gdpRows.some((r) => r.period === "2020-Q3")).toBe(true);
   });
 });

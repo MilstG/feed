@@ -159,7 +159,15 @@ export async function fetchPrimary(
     case "claims":
       if (backfill && config.fredApiKey) {
         const fred = await fetchFredBackup(release, config).catch(() => null);
-        if (fred && fred.actuals.length) return fred;
+        if (fred && fred.actuals.length) {
+          fred.actuals = fred.actuals.map((row) => {
+            if (row.releasedAt || !/^\d{4}-\d{2}-\d{2}$/.test(row.period)) return row;
+            const [y, m, d] = row.period.split("-").map(Number);
+            const thuIso = new Date(Date.UTC(y, m - 1, d + 5)).toISOString().slice(0, 10);
+            return { ...row, releasedAt: atNewYork(thuIso, "08:30").toUTC().toISO() };
+          });
+          return fred;
+        }
       }
       return fetchDol();
     case "ism_manufacturing":

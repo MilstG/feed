@@ -252,7 +252,7 @@ async function writePrint(
     `insert into release_prints (release_id, period, released_at, source, source_url, estimate, detail)
      values ($1, $2, $3, $4, $5, $6, $7::jsonb)
      on conflict (release_id, period) do update set
-       released_at = coalesce(excluded.released_at, release_prints.released_at),
+       released_at = coalesce(release_prints.released_at, excluded.released_at),
        source = excluded.source,
        source_url = coalesce(excluded.source_url, release_prints.source_url),
        estimate = coalesce(excluded.estimate, release_prints.estimate),
@@ -493,15 +493,28 @@ export async function getPrint(db: Db, release: string, period: string): Promise
 
 export async function listPrints(db: Db, release: string, limit: number, since?: string): Promise<PrintRecord[]> {
   const clamped = Math.min(5000, Math.max(1, limit));
-  const periods = since
-    ? await db.query<{ period: string }>(
-        "select period from release_prints where release_id = $1 and period >= $2 order by period desc limit $3",
-        [release, since.slice(0, 10), clamped],
-      )
-    : await db.query<{ period: string }>(
-        "select period from release_prints where release_id = $1 order by period desc limit $2",
-        [release, clamped],
-      );
+  let periods: Array<{ period: string }>;
+  if (since) {
+    const sinceDay = since.slice(0, 10);
+    const sinceMonth = since.slice(0, 7);
+    const monthNum = Number(since.slice(5, 7));
+    const sinceQuarter = `${since.slice(0, 4)}-Q${Math.floor((Math.max(1, monthNum) - 1) / 3) + 1}`;
+    periods = await db.query<{ period: string }>(
+      `select period from release_prints
+       where release_id = $1 and (
+         (length(period) = 10 and period >= $2) or
+         (period like '____-Q_' and period >= $4) or
+         (length(period) = 7 and period not like '____-Q_' and period >= $3)
+       )
+       order by period desc limit $5`,
+      [release, sinceDay, sinceMonth, sinceQuarter, clamped],
+    );
+  } else {
+    periods = await db.query<{ period: string }>(
+      "select period from release_prints where release_id = $1 order by period desc limit $2",
+      [release, clamped],
+    );
+  }
   const prints: PrintRecord[] = [];
   for (const row of periods) {
     const print = await getPrint(db, release, row.period);
